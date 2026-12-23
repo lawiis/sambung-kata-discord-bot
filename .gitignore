@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+bot.log
+bot.pid
+data/user_channels.json
+rust_core/target/
