@@ -6,3 +6,7 @@ bot.log
 bot.pid
 data/user_channels.json
 rust_core/target/
+data/settings.json
+data/.dashboard_token
+*.dll.bak
+data/.dashboard_url

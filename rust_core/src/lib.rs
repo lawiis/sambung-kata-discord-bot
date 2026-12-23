@@ -26,19 +26,61 @@ fn is_ascii_lower_word(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase())
 }
 
-fn difficulty_weight(word: &str) -> u8 {
-    match word.as_bytes().last().copied().unwrap_or(0) {
-        b'x' => 100,
-        b'q' => 95,
-        b'z' => 90,
-        b'v' => 80,
-        b'f' => 75,
-        b'w' => 70,
-        b'y' => 65,
-        b'k' => 55,
-        b'j' => 50,
-        _ => 0,
+/// Bobot huruf akhir untuk urutan "Tersulit". Bisa diubah lewat `sk_set_weights`.
+static WEIGHTS: OnceLock<RwLock<WeightTable>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct WeightTable([u16; 26]);
+
+impl Default for WeightTable {
+    fn default() -> Self {
+        let mut table = [0u16; 26];
+        for (letter, weight) in [
+            (b'x', 100),
+            (b'q', 95),
+            (b'z', 90),
+            (b'v', 80),
+            (b'f', 75),
+            (b'w', 70),
+            (b'y', 65),
+            (b'k', 55),
+            (b'j', 50),
+        ] {
+            table[(letter - b'a') as usize] = weight;
+        }
+        WeightTable(table)
     }
+}
+
+impl WeightTable {
+    fn of(&self, word: &str) -> u16 {
+        match word.as_bytes().last() {
+            Some(b @ b'a'..=b'z') => self.0[(*b - b'a') as usize],
+            _ => 0,
+        }
+    }
+}
+
+fn weight_table() -> &'static RwLock<WeightTable> {
+    WEIGHTS.get_or_init(|| RwLock::new(WeightTable::default()))
+}
+
+fn current_weights() -> WeightTable {
+    weight_table()
+        .read()
+        .map(|g| *g)
+        .unwrap_or_default()
+}
+
+/// Urutan "Tersulit": bobot huruf akhir, lalu kata lebih panjang, lalu alfabetis.
+fn hard_sort_by(az_words: &[String], table: &WeightTable) -> Vec<String> {
+    let mut hard = az_words.to_vec();
+    hard.sort_unstable_by(|a, b| {
+        let ka = (table.of(a), a.len(), a.as_str());
+        let kb = (table.of(b), b.len(), b.as_str());
+        kb.cmp(&ka)
+    });
+    hard
 }
 
 fn build_dictionary(az_words: Vec<String>, raw_extra: Vec<String>) -> Dictionary {
@@ -53,12 +95,7 @@ fn build_dictionary(az_words: Vec<String>, raw_extra: Vec<String>) -> Dictionary
     let mut long = az_words.clone();
     long.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
-    let mut hard = az_words.clone();
-    hard.sort_unstable_by(|a, b| {
-        let ka = (difficulty_weight(a), a.len(), a.as_str());
-        let kb = (difficulty_weight(b), b.len(), b.as_str());
-        kb.cmp(&ka)
-    });
+    let hard = hard_sort_by(&az_words, &current_weights());
 
     Dictionary {
         az: az_words,
@@ -227,7 +264,8 @@ pub unsafe extern "C" fn sk_search_page(
         return std::ptr::null_mut();
     };
     let q = raw_q.trim().to_ascii_lowercase();
-    if !is_ascii_lower_word(&q) {
+    // Query kosong diizinkan: dipakai dashboard untuk menjelajah seluruh kamus.
+    if !q.bytes().all(|b| b.is_ascii_lowercase()) {
         return CString::new("").map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut());
     }
 
@@ -309,6 +347,7 @@ pub unsafe extern "C" fn sk_add_word(path_ptr: *const c_char, word_ptr: *const c
         return -1;
     }
 
+    let weights = current_weights();
     let Ok(mut guard) = dict_lock().write() else {
         return -2;
     };
@@ -334,11 +373,11 @@ pub unsafe extern "C" fn sk_add_word(path_ptr: *const c_char, word_ptr: *const c
         .unwrap_or_else(|p| p);
     guard.long.insert(pos_long, trimmed.clone());
 
-    let target_hard = (difficulty_weight(&trimmed), trimmed.len(), trimmed.as_str());
+    let target_hard = (weights.of(&trimmed), trimmed.len(), trimmed.as_str());
     let pos_hard = guard
         .hard
         .binary_search_by(|w| {
-            let kw = (difficulty_weight(w), w.len(), w.as_str());
+            let kw = (weights.of(w), w.len(), w.as_str());
             target_hard.cmp(&kw)
         })
         .unwrap_or_else(|p| p);
@@ -348,6 +387,114 @@ pub unsafe extern "C" fn sk_add_word(path_ptr: *const c_char, word_ptr: *const c
         return -2;
     }
     1
+}
+
+/// Hapus satu kata dari index dan dari kamus di disk.
+/// Return: 1 = terhapus, 0 = tidak ditemukan, -1 = input tidak valid, -2 = io error.
+#[no_mangle]
+pub unsafe extern "C" fn sk_remove_word(path_ptr: *const c_char, word_ptr: *const c_char) -> i32 {
+    let Some(path) = cstr_to_str(path_ptr) else {
+        return -2;
+    };
+    let Some(raw) = cstr_to_str(word_ptr) else {
+        return -1;
+    };
+
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !is_ascii_lower_word(&trimmed) {
+        return -1;
+    }
+
+    let weights = current_weights();
+    let Ok(mut guard) = dict_lock().write() else {
+        return -2;
+    };
+
+    if !guard.set.remove(&trimmed) {
+        return 0;
+    }
+
+    if let Ok(pos) = guard.az.binary_search(&trimmed) {
+        guard.az.remove(pos);
+    }
+    if let Ok(pos) = guard
+        .short
+        .binary_search_by(|w| w.len().cmp(&trimmed.len()).then_with(|| w.cmp(&trimmed)))
+    {
+        guard.short.remove(pos);
+    }
+    if let Ok(pos) = guard
+        .long
+        .binary_search_by(|w| trimmed.len().cmp(&w.len()).then_with(|| w.cmp(&trimmed)))
+    {
+        guard.long.remove(pos);
+    }
+    let hard_key = (weights.of(&trimmed), trimmed.len(), trimmed.as_str());
+    if let Ok(pos) = guard.hard.binary_search_by(|w| {
+        hard_key.cmp(&(weights.of(w), w.len(), w.as_str()))
+    }) {
+        guard.hard.remove(pos);
+    }
+
+    if write_kamus_json(path, &guard).is_err() {
+        return -2;
+    }
+    1
+}
+
+/// Ganti bobot huruf akhir untuk urutan "Tersulit".
+/// Format spec: `x:100,q:95,z:90` — huruf yang tidak disebut direset ke 0.
+/// Return: jumlah bobot yang diterapkan, atau -1 jika spec tidak valid.
+#[no_mangle]
+pub unsafe extern "C" fn sk_set_weights(spec_ptr: *const c_char) -> i32 {
+    let Some(spec) = cstr_to_str(spec_ptr) else {
+        return -1;
+    };
+
+    let mut table = [0u16; 26];
+    let mut applied = 0i32;
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (letter, value) = match part.split_once(':') {
+            Some(pair) => pair,
+            None => return -1,
+        };
+        let bytes = letter.trim().as_bytes();
+        if bytes.len() != 1 || !bytes[0].is_ascii_lowercase() {
+            return -1;
+        }
+        let weight: u16 = match value.trim().parse() {
+            Ok(v) => v,
+            Err(_) => return -1,
+        };
+        table[(bytes[0] - b'a') as usize] = weight;
+        applied += 1;
+    }
+
+    // Urutan lock selalu weights -> dict supaya tidak deadlock.
+    if let Ok(mut guard) = weight_table().write() {
+        *guard = WeightTable(table);
+    } else {
+        return -1;
+    }
+
+    let weights = WeightTable(table);
+    if let Ok(mut guard) = dict_lock().write() {
+        guard.hard = hard_sort_by(&guard.az, &weights);
+    }
+    applied
+}
+
+/// Jumlah entri kamus yang bukan `[a-z]+` (mis. `abrit-abritan`) dan ikut disimpan ulang.
+#[no_mangle]
+pub extern "C" fn sk_extra_count() -> i64 {
+    dict_lock()
+        .read()
+        .map(|g| g.raw_extra.len() as i64)
+        .unwrap_or(0)
 }
 
 #[no_mangle]

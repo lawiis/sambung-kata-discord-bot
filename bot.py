@@ -1,10 +1,13 @@
 import asyncio
 import ctypes
 import json
+import math
 import os
 import re
+import threading
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import aiohttp
 import discord
@@ -12,16 +15,17 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+import dashboard
+from config import DEFAULT_WEIGHTS, get_settings
+
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0") or 0)
 DATA_FILE = Path(os.getenv("DICTIONARY_FILE", "data/kamus.json"))
 USER_CHANNELS_FILE = Path(os.getenv("USER_CHANNELS_FILE", "data/user_channels.json"))
-API_URL = "https://contek-sambung-kata.vercel.app/api/kamus"
+LOG_FILE = Path("bot.log")
 
-PAGE_SIZE = 24
-DEFAULT_STATE = {"mode": "prefix", "sort": "short"}
 VALID_MODES = {
     "prefix": "Awalan",
     "suffix": "Akhiran",
@@ -44,17 +48,35 @@ INLINE_MODE_ALIASES = {
     "mengandung": "contains",
     "contains": "contains",
 }
-DIFFICULTY_WEIGHTS = {
-    "x": 100,
-    "q": 95,
-    "z": 90,
-    "v": 80,
-    "w": 75,
-    "f": 70,
-    "y": 65,
-    "k": 55,
-    "j": 50,
-}
+
+START_TIME = time.time()
+
+
+def cfg() -> dict[str, Any]:
+    return get_settings()
+
+
+def api_url() -> str:
+    return cfg()["api_url"]
+
+
+def page_size() -> int:
+    return cfg()["page_size"]
+
+
+def default_state() -> dict[str, str]:
+    settings = cfg()
+    return {"mode": settings["default_mode"], "sort": settings["default_sort"]}
+
+
+def difficulty_weights() -> dict[str, int]:
+    return cfg()["difficulty_weights"]
+
+
+def embed_color(kind: str) -> discord.Color:
+    hex_value = cfg()["embed"][f"{kind}_color"]
+    return discord.Color(int(hex_value.lstrip("#"), 16))
+
 
 # Per-user state and user-created channels.
 sessions: dict[int, dict] = {}
@@ -62,11 +84,23 @@ user_channels: dict[int, int] = {}
 words: list[str] = []
 word_set: set[str] = set()
 dict_lock = asyncio.Lock()
+write_lock = __import__("threading").Lock()
 
 MODE_TO_INT = {"prefix": 0, "suffix": 1, "contains": 2}
 SORT_TO_INT = {"az": 0, "short": 1, "long": 2, "hard": 3}
 
 RUST_DLL_PATH = Path(__file__).resolve().parent / "sambung_kata_rs.dll"
+
+
+def _bind(lib, name: str, argtypes: list, restype):
+    """Ambil simbol opsional dari DLL. DLL lama tanpa simbol ini tetap bisa dipakai."""
+    try:
+        fn = getattr(lib, name)
+    except AttributeError:
+        return None
+    fn.argtypes = argtypes
+    fn.restype = restype
+    return fn
 
 
 def _load_rust_core():
@@ -93,12 +127,19 @@ def _load_rust_core():
         lib.sk_add_word.restype = ctypes.c_int32
         lib.sk_free_str.argtypes = [ctypes.c_void_p]
         lib.sk_free_str.restype = None
+
+        _rust_ext["remove_word"] = _bind(
+            lib, "sk_remove_word", [ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int32
+        )
+        _rust_ext["set_weights"] = _bind(lib, "sk_set_weights", [ctypes.c_char_p], ctypes.c_int32)
+        _rust_ext["extra_count"] = _bind(lib, "sk_extra_count", [], ctypes.c_int64)
         return lib
     except OSError as exc:
         print(f"[WARN] Gagal memuat Rust core ({exc}), fallback ke Python.")
         return None
 
 
+_rust_ext: dict[str, Any] = {}
 _rust = _load_rust_core()
 
 
@@ -175,13 +216,177 @@ async def add_word_to_dictionary(raw_input: str) -> tuple[bool, str]:
 
         merged = sorted(set(raw_items) | word_set | {text})
         DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-        DATA_FILE.write_text(json.dumps({"kata": merged}, indent=2, ensure_ascii=False), encoding="utf-8")
+        payload = json.dumps({"kata": merged}, indent=2, ensure_ascii=False)
+        DATA_FILE.write_bytes(payload.encode("utf-8"))
 
         word_set.add(text)
         words.append(text)
         words.sort()
 
     return True, f"Kata **{text}** ditambahkan ke kamus (total aktif: **{len(words):,}** kata)."
+
+
+BULK_THRESHOLD = 12
+
+
+def classify_words(candidates: list[str]) -> dict[str, list[str]]:
+    """Pisahkan kandidat jadi valid/baru, duplikat, dan tidak valid — tanpa menyimpan apa pun."""
+    fresh: list[str] = []
+    duplicates: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+
+    for candidate in candidates:
+        word = candidate.strip().lower()
+        if word in seen:
+            continue
+        seen.add(word)
+        if not re.fullmatch(r"[a-z]+", word):
+            invalid.append(candidate)
+        elif word_exists(word):
+            duplicates.append(word)
+        else:
+            fresh.append(word)
+
+    return {"fresh": fresh, "duplicates": duplicates, "invalid": invalid}
+
+
+def _rewrite_kamus_file(add: set[str], remove: set[str]) -> None:
+    """Tulis ulang kamus.json secara atomik, lalu biarkan pemanggil memuat ulang index."""
+    with write_lock:
+        entries: list[str] = []
+        if DATA_FILE.exists():
+            raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                raw = raw.get("kata", [])
+            if isinstance(raw, list):
+                entries = [str(item) for item in raw if isinstance(item, str)]
+
+        valid: set[str] = set()
+        extras: set[str] = set()
+        for entry in entries:
+            word = entry.strip().lower()
+            if not word:
+                continue
+            (valid if re.fullmatch(r"[a-z]+", word) else extras).add(word)
+
+        # Entri non-[a-z] (mis. "abrit-abritan") dilestarikan, sama seperti perilaku Rust core.
+        merged = sorted((valid | add) - remove | extras)
+        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = DATA_FILE.parent / f"{DATA_FILE.name}.tmp"
+        # write_bytes dipakai agar LF tidak diterjemahkan jadi CRLF oleh Windows.
+        payload = json.dumps({"kata": merged}, indent=2, ensure_ascii=False)
+        tmp.write_bytes(payload.encode("utf-8"))
+        tmp.replace(DATA_FILE)
+
+
+async def apply_word_changes(add: list[str], remove: list[str]) -> dict[str, Any]:
+    """Tambah/hapus kata secara massal. Memilih jalur tercepat sesuai banyaknya perubahan."""
+    started = time.perf_counter()
+    loop = asyncio.get_running_loop()
+    add_set = {w for w in add if re.fullmatch(r"[a-z]+", w)}
+    remove_set = {w for w in remove if re.fullmatch(r"[a-z]+", w)}
+    rejected = sorted({w for w in list(add) + list(remove) if not re.fullmatch(r"[a-z]+", w)})
+    report: dict[str, Any] = {
+        "added": [],
+        "duplicates": [],
+        "removed": [],
+        "missing": [],
+        "rejected": rejected,
+    }
+
+    if not add_set and not remove_set:
+        report["total"] = word_count()
+        report["ms"] = round((time.perf_counter() - started) * 1000, 1)
+        return report
+
+    path = str(DATA_FILE).encode("utf-8")
+    remove_fn = _rust_ext.get("remove_word")
+    incremental = (
+        _rust is not None
+        and len(add_set) + len(remove_set) <= BULK_THRESHOLD
+        and (not remove_set or remove_fn is not None)
+    )
+
+    if incremental:
+        for word in sorted(add_set):
+            rc = int(await loop.run_in_executor(None, _rust.sk_add_word, path, word.encode("utf-8")))
+            if rc == 1:
+                report["added"].append(word)
+            elif rc == 0:
+                report["duplicates"].append(word)
+            else:
+                raise RuntimeError(f"Gagal menambahkan kata `{word}` (kode {rc}).")
+        for word in sorted(remove_set):
+            rc = int(await loop.run_in_executor(None, remove_fn, path, word.encode("utf-8")))
+            if rc == 1:
+                report["removed"].append(word)
+            elif rc == 0:
+                report["missing"].append(word)
+            else:
+                raise RuntimeError(f"Gagal menghapus kata `{word}` (kode {rc}).")
+    else:
+        for word in sorted(add_set):
+            (report["added"] if not word_exists(word) else report["duplicates"]).append(word)
+        for word in sorted(remove_set):
+            (report["removed"] if word_exists(word) else report["missing"]).append(word)
+
+        pending_add = set(report["added"])
+        pending_remove = set(report["removed"])
+        await loop.run_in_executor(None, _rewrite_kamus_file, pending_add, pending_remove)
+        await loop.run_in_executor(None, load_dictionary)
+
+    report["total"] = word_count()
+    report["ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return report
+
+
+def push_weights(weights: dict[str, int]) -> bool:
+    """Kirim bobot 'Tersulit' ke Rust core supaya kedua engine sepakat."""
+    fn = _rust_ext.get("set_weights")
+    if _rust is None or fn is None:
+        return False
+    spec = ",".join(f"{letter}:{value}" for letter, value in sorted(weights.items()))
+    return int(fn(spec.encode("utf-8"))) >= 0
+
+
+def apply_runtime_settings() -> None:
+    """Terapkan bagian setting yang butuh aksi di sisi bot (bukan cuma dibaca ulang)."""
+    settings = cfg()
+    push_weights(settings["difficulty_weights"])
+    try:
+        bot.command_prefix = commands.when_mentioned_or(settings["command_prefix"])
+    except NameError:
+        pass
+
+
+def dictionary_stats() -> dict[str, Any]:
+    extra_fn = _rust_ext.get("extra_count")
+    if _rust is not None and extra_fn is not None:
+        extras = int(extra_fn())
+    else:
+        extras = max(0, len(raw_entry_count()) - word_count())
+    return {
+        "active": word_count(),
+        "extras": extras,
+        "engine": "Rust" if _rust is not None else "Python",
+        "file": str(DATA_FILE),
+        "file_bytes": DATA_FILE.stat().st_size if DATA_FILE.exists() else 0,
+        "weights_live": _rust_ext.get("set_weights") is not None,
+        "remove_supported": _rust_ext.get("remove_word") is not None,
+    }
+
+
+def raw_entry_count() -> int:
+    if not DATA_FILE.exists():
+        return 0
+    try:
+        raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if isinstance(raw, dict):
+        raw = raw.get("kata", [])
+    return len(raw) if isinstance(raw, list) else 0
 
 
 def load_user_channels() -> None:
@@ -208,25 +413,22 @@ def is_allowed_channel(channel_id: int) -> bool:
 
 
 def get_user_state(user_id: int) -> dict:
-    return sessions.setdefault(user_id, DEFAULT_STATE.copy())
-
-
-def difficulty_score(word: str) -> tuple[int, int, str]:
-    # Prioritaskan kata dengan huruf akhir yang jarang menjadi sambungan.
-    return (DIFFICULTY_WEIGHTS.get(word[-1], 0), len(word), word)
+    return sessions.setdefault(user_id, default_state())
 
 
 def parse_query(raw_content: str, default_mode: str) -> Optional[tuple[str, str]]:
+    settings = cfg()
+    min_len = settings["min_query_length"]
     text = raw_content.strip().lower()
     if ":" in text:
         prefix, _, rest = text.partition(":")
         mode = INLINE_MODE_ALIASES.get(prefix.strip())
         query = rest.strip()
-        if mode and re.fullmatch(r"[a-z]+", query):
+        if mode and re.fullmatch(rf"[a-z]{{{min_len},}}", query):
             return mode, query
         return None
 
-    if re.fullmatch(r"[a-z]+", text):
+    if re.fullmatch(rf"[a-z]{{{min_len},}}", text):
         return default_mode, text
     return None
 
@@ -245,54 +447,92 @@ def find_words(query: str, mode: str, sorting: str) -> list[str]:
     else:
         found = []
 
-    if sorting == "short":
-        found.sort(key=lambda w: (len(w), w))
-    elif sorting == "long":
-        found.sort(key=lambda w: (-len(w), w))
-    elif sorting == "hard":
-        found.sort(key=difficulty_score, reverse=True)
-    else:
-        found.sort()
+    # Urutan "Tersulit" memprioritaskan huruf akhir yang jarang jadi sambungan.
+    found.sort(key=sort_key(sorting), reverse=sorting == "hard")
     return found
 
 
-def find_words_page(query: str, mode: str, sorting: str, page: int, page_size: int = PAGE_SIZE) -> tuple[list[str], int]:
+def _rust_search_page(q: str, mode: str, sorting: str, offset: int, limit: int) -> tuple[list[str], int]:
+    total_out = ctypes.c_size_t(0)
+    ptr = _rust.sk_search_page(
+        q.encode("utf-8"),
+        MODE_TO_INT.get(mode, 0),
+        SORT_TO_INT.get(sorting, 0),
+        max(0, offset),
+        limit,
+        ctypes.byref(total_out),
+    )
+    if not ptr:
+        return [], 0
+    try:
+        raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value or b""
+        text = raw_bytes.decode("utf-8", errors="ignore")
+        return (text.split("\n") if text else []), int(total_out.value)
+    finally:
+        _rust.sk_free_str(ptr)
+
+
+def find_words_page(
+    query: str,
+    mode: str,
+    sorting: str,
+    page: int,
+    per_page: Optional[int] = None,
+) -> tuple[list[str], int]:
+    limit = per_page if per_page is not None else page_size()
     q = query.lower().strip()
     if not q or not re.fullmatch(r"[a-z]+", q):
         return [], 0
 
     if _rust is not None:
-        total_out = ctypes.c_size_t(0)
-        offset = max(0, page) * page_size
-        ptr = _rust.sk_search_page(
-            q.encode("utf-8"),
-            MODE_TO_INT.get(mode, 0),
-            SORT_TO_INT.get(sorting, 0),
-            offset,
-            page_size,
-            ctypes.byref(total_out),
-        )
-        if not ptr:
-            return [], 0
-        try:
-            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value or b""
-            text = raw_bytes.decode("utf-8", errors="ignore")
-            items = text.split("\n") if text else []
-            return items, int(total_out.value)
-        finally:
-            _rust.sk_free_str(ptr)
+        return _rust_search_page(q, mode, sorting, max(0, page) * limit, limit)
 
     all_results = find_words(q, mode, sorting)
-    start = max(0, page) * page_size
-    return all_results[start : start + page_size], len(all_results)
+    start = max(0, page) * limit
+    return all_results[start : start + limit], len(all_results)
+
+
+def sort_key(sorting: str):
+    weights = difficulty_weights()
+    if sorting == "short":
+        return lambda w: (len(w), w)
+    if sorting == "long":
+        return lambda w: (-len(w), w)
+    if sorting == "hard":
+        return lambda w: (weights.get(w[-1], 0), len(w), w)
+    return lambda w: w
+
+
+def browse_words_page(
+    query: str,
+    mode: str,
+    sorting: str,
+    page: int,
+    per_page: int,
+) -> tuple[list[str], int]:
+    """Pencarian untuk dashboard: query kosong berarti jelajahi seluruh kamus."""
+    q = (query or "").strip().lower()
+    if q and not re.fullmatch(r"[a-z]+", q):
+        return [], 0
+    if q or _rust is not None:
+        if _rust is not None:
+            return _rust_search_page(q, mode, sorting, max(0, page) * per_page, per_page)
+        return find_words_page(q, mode, sorting, page, per_page)
+
+    ordered = sorted(words, key=sort_key(sorting), reverse=sorting == "hard")
+    start = max(0, page) * per_page
+    return ordered[start : start + per_page], len(ordered)
 
 
 async def validate_word(word: str) -> Optional[bool]:
     """Optional exact-word validation through the documented API."""
+    settings = cfg()
+    if not settings["api_validation"]:
+        return None
     timeout = aiohttp.ClientTimeout(total=8)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(API_URL, params={"text": word}) as response:
+            async with session.get(settings["api_url"], params={"text": word}) as response:
                 response.raise_for_status()
                 payload = await response.json()
                 return payload.get("hasil") == "ADA"
@@ -301,21 +541,20 @@ async def validate_word(word: str) -> Optional[bool]:
 
 
 def make_panel_embed(user: discord.abc.User, state: dict) -> discord.Embed:
+    text = cfg()["embed"]
     mode = VALID_MODES[state["mode"]]
     sorting = VALID_SORTS[state["sort"]]
     embed = discord.Embed(
-        title="Sambung Kata Helper",
-        description=(
-            "Pilih mode dan urutan pencarian lewat menu di bawah.\n"
-            "Setelah itu, kirim 1 atau lebih huruf di channel ini (contoh: `k`, `ks`, `ng`).\n"
-            "Shortcut cepat: `awalan:ks`, `akhiran:ng`, `cari:ks`."
-        ),
-        color=discord.Color.blurple(),
+        title=text["panel_title"],
+        description=text["panel_description"],
+        color=embed_color("panel"),
     )
     embed.add_field(name="Mode", value=mode, inline=True)
     embed.add_field(name="Urutan", value=sorting, inline=True)
     embed.add_field(name="Database lokal", value=f"{word_count():,} kata", inline=True)
-    embed.set_footer(text=f"Pengaturan ini milik {user.display_name}")
+    credit = text["footer_credit"].strip()
+    footer = f"{credit} · Pengaturan milik {user.display_name}" if credit else f"Pengaturan ini milik {user.display_name}"
+    embed.set_footer(text=footer[:2000])
     return embed
 
 
@@ -327,22 +566,25 @@ def make_result_embed(
     total: int,
     page: int = 0,
 ) -> discord.Embed:
+    text = cfg()["embed"]
+    per_page = page_size()
     mode = VALID_MODES[mode_key]
     sorting = VALID_SORTS[state["sort"]]
-    total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    total_pages = max(1, (total + per_page - 1) // per_page)
     page = max(0, min(page, total_pages - 1))
+    title = text["result_title"].format(mode=mode.lower(), query=query)[:256]
 
     header = f"Urutan: **{sorting}** · Ditemukan: **{total:,}** kata"
     if not total or not shown:
         embed = discord.Embed(
-            title=f"Hasil {mode.lower()}: `{query}`",
+            title=title,
             description=f"{header}\n\nTidak ada kata yang cocok di database lokal.",
-            color=discord.Color.orange(),
+            color=embed_color("empty"),
         )
-        embed.set_footer(text="Tips: coba mode Mengandung (cari:kata) atau periksa data/kamus.json.")
+        embed.set_footer(text=text["empty_hint"][:2000])
         return embed
 
-    start = page * PAGE_SIZE
+    start = page * per_page
     lines = [f"`{i:02}`  `{word}`" for i, word in enumerate(shown, start + 1)]
 
     # Jaga panjang description agar selalu di bawah batas 4096 karakter Discord.
@@ -355,9 +597,9 @@ def make_result_embed(
         char_count += len(line) + 1
 
     embed = discord.Embed(
-        title=f"Hasil {mode.lower()}: `{query}`",
+        title=title,
         description=f"{header}\n\n" + "\n".join(body_lines),
-        color=discord.Color.blurple(),
+        color=embed_color("result"),
     )
     end = start + len(body_lines)
     embed.set_footer(
@@ -461,7 +703,9 @@ class ResultView(discord.ui.View):
         self.query = query
         self.total = total
         self.page = 0
-        self.total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        # Ukuran halaman dikunci saat view dibuat supaya navigasi tetap konsisten.
+        self.per_page = page_size()
+        self.total_pages = max(1, (total + self.per_page - 1) // self.per_page)
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
@@ -481,7 +725,7 @@ class ResultView(discord.ui.View):
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.page = max(0, self.page - 1)
         self._sync_buttons()
-        shown, total = find_words_page(self.query, self.mode_key, self.state["sort"], self.page, PAGE_SIZE)
+        shown, total = find_words_page(self.query, self.mode_key, self.state["sort"], self.page, self.per_page)
         embed = make_result_embed(self.state, self.mode_key, self.query, shown, total, self.page)
         await interaction.response.edit_message(embed=embed, view=self)
 
@@ -489,7 +733,7 @@ class ResultView(discord.ui.View):
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.page = min(self.total_pages - 1, self.page + 1)
         self._sync_buttons()
-        shown, total = find_words_page(self.query, self.mode_key, self.state["sort"], self.page, PAGE_SIZE)
+        shown, total = find_words_page(self.query, self.mode_key, self.state["sort"], self.page, self.per_page)
         embed = make_result_embed(self.state, self.mode_key, self.query, shown, total, self.page)
         await interaction.response.edit_message(embed=embed, view=self)
 
@@ -550,7 +794,7 @@ class SearchPanel(discord.ui.View):
 
     @discord.ui.button(label="Reset", style=discord.ButtonStyle.secondary, custom_id="skh:reset")
     async def reset(self, interaction: discord.Interaction, button: discord.ui.Button):
-        sessions[interaction.user.id] = DEFAULT_STATE.copy()
+        sessions[interaction.user.id] = default_state()
         await interaction.response.edit_message(
             embed=make_panel_embed(interaction.user, sessions[interaction.user.id]),
             view=self,
@@ -581,16 +825,131 @@ class InitialPanel(discord.ui.View):
         await interaction.followup.send(msg, ephemeral=True)
 
 
+class DashboardBridge(dashboard.Bridge):
+    """Jembatan antara server dashboard dan keadaan bot yang sedang hidup."""
+
+    def word_count(self) -> int:
+        return word_count()
+
+    def stats(self) -> dict[str, Any]:
+        return dictionary_stats()
+
+    def browse(self, query: str, mode: str, sorting: str, page: int, size: int) -> tuple[list[str], int]:
+        return browse_words_page(query, mode, sorting, page, size)
+
+    def classify(self, candidates: list[str]) -> dict[str, list[str]]:
+        return classify_words(candidates)
+
+    def bot_status(self) -> dict[str, Any]:
+        user = bot.user
+        # bot.latency bisa inf/NaN sebelum koneksi gateway terbentuk; keduanya bukan JSON valid.
+        latency = bot.latency
+        return {
+            "ready": bot.is_ready(),
+            "name": str(user) if user else None,
+            "id": user.id if user else None,
+            "latency_ms": round(latency * 1000, 1) if math.isfinite(latency) else None,
+            "uptime_s": int(time.time() - START_TIME),
+            "prefix": cfg()["command_prefix"],
+            "main_channel": CHANNEL_ID or None,
+            "sessions": len(sessions),
+            "guilds": [
+                {"id": g.id, "name": g.name, "members": g.member_count}
+                for g in bot.guilds
+            ],
+        }
+
+    def list_channels(self) -> list[dict[str, Any]]:
+        rows = []
+        for user_id, channel_id in user_channels.items():
+            channel = bot.get_channel(channel_id)
+            member = bot.get_user(user_id)
+            rows.append(
+                {
+                    "user_id": user_id,
+                    "user_name": str(member) if member else None,
+                    "channel_id": channel_id,
+                    "channel_name": getattr(channel, "name", None),
+                    "alive": isinstance(channel, discord.TextChannel),
+                }
+            )
+        return sorted(rows, key=lambda r: r["user_name"] or str(r["user_id"]))
+
+    def read_log(self, lines: int) -> str:
+        if not LOG_FILE.exists():
+            return ""
+        try:
+            with LOG_FILE.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - 256 * 1024))
+                tail = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+        return "\n".join(tail.splitlines()[-max(1, min(lines, 2000)) :])
+
+    def apply_settings(self) -> None:
+        apply_runtime_settings()
+
+    async def apply_changes(self, add: list[str], remove: list[str]) -> dict[str, Any]:
+        return await apply_word_changes(add, remove)
+
+    async def reload_dictionary(self) -> dict[str, Any]:
+        started = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        count = await loop.run_in_executor(None, load_dictionary)
+        return {"count": count, "ms": round((time.perf_counter() - started) * 1000, 1)}
+
+    async def check_word(self, word: str) -> dict[str, Any]:
+        return {
+            "word": word,
+            "local": word_exists(word),
+            "api": await validate_word(word),
+        }
+
+    async def drop_channel(self, user_id: int) -> dict[str, Any]:
+        channel = bot.get_channel(user_channels.get(user_id, 0))
+        guild = getattr(channel, "guild", None) or (bot.guilds[0] if bot.guilds else None)
+        if guild is None:
+            return {"ok": False, "message": "Bot belum tergabung di server mana pun."}
+        ok, message = await delete_personal_channel(guild, user_id)
+        return {"ok": ok, "message": message}
+
+
 class SambungKataBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(command_prefix=commands.when_mentioned_or("!"), intents=intents)
+        super().__init__(
+            command_prefix=commands.when_mentioned_or(get_settings()["command_prefix"]),
+            intents=intents,
+        )
         self.panel_sent = False
         self.commands_synced = False
+        self.dashboard = None
 
     async def setup_hook(self) -> None:
         self.add_view(InitialPanel())
+        load_user_channels()
+        apply_runtime_settings()
+
+        loop = asyncio.get_running_loop()
+        try:
+            count = await loop.run_in_executor(None, load_dictionary)
+        except Exception as exc:
+            count = 0
+            print(f"[ERROR] Gagal membaca kamus: {exc}")
+        else:
+            engine = "Rust" if _rust is not None else "Python"
+            print(f"Kamus siap: {count:,} kata aktif ({engine})")
+
+        self.dashboard = await dashboard.start(DashboardBridge())
+
+    async def close(self) -> None:
+        if self.dashboard is not None:
+            await dashboard.stop(self.dashboard)
+            self.dashboard = None
+        await super().close()
 
 
 bot = SambungKataBot()
@@ -598,17 +957,8 @@ bot = SambungKataBot()
 
 @bot.event
 async def on_ready():
-    load_user_channels()
-    count = word_count()
-    if not count:
-        try:
-            count = load_dictionary()
-        except Exception as exc:
-            count = 0
-            print(f"[ERROR] Gagal membaca kamus: {exc}")
-
     engine = "Rust" if _rust is not None else "Python"
-    print(f"Login sebagai {bot.user} | {count:,} kata dimuat ({engine})")
+    print(f"Login sebagai {bot.user} | {word_count():,} kata dimuat ({engine})")
 
     if not bot.commands_synced:
         for guild in bot.guilds:
@@ -620,7 +970,7 @@ async def on_ready():
                 print(f"[WARN] Gagal sync slash command di {guild.name}: {exc}")
         bot.commands_synced = True
 
-    if bot.panel_sent:
+    if bot.panel_sent or not cfg()["auto_panel_on_ready"]:
         return
 
     if not CHANNEL_ID:
@@ -636,7 +986,7 @@ async def on_ready():
 
     try:
         await channel.send(
-            embed=make_panel_embed(bot.user, DEFAULT_STATE),
+            embed=make_panel_embed(bot.user, default_state()),
             view=InitialPanel(),
         )
         bot.panel_sent = True
@@ -783,9 +1133,14 @@ async def on_message(message: discord.Message):
         return
 
     mode_key, query = parsed
-    shown, total = find_words_page(query, mode_key, state["sort"], page=0, page_size=PAGE_SIZE)
+    per_page = page_size()
+    shown, total = find_words_page(query, mode_key, state["sort"], page=0, per_page=per_page)
     embed = make_result_embed(state, mode_key, query, shown, total, page=0)
-    view = ResultView(message.author.id, state, mode_key, query, total) if total > PAGE_SIZE else None
+    view = ResultView(message.author.id, state, mode_key, query, total) if total > per_page else None
+    dashboard.log_event(
+        "cari",
+        f"{message.author} · {VALID_MODES[mode_key].lower()} `{query}` → {total:,} kata",
+    )
     await message.reply(
         embed=embed,
         view=view,

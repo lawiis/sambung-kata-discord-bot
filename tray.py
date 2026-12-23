@@ -1,7 +1,9 @@
+import json
 import os
 import subprocess
 import sys
 import threading
+import webbrowser
 from pathlib import Path
 
 import pystray
@@ -11,6 +13,8 @@ BASE_DIR = Path(__file__).resolve().parent
 BOT_SCRIPT = BASE_DIR / "bot.py"
 LOG_FILE = BASE_DIR / "bot.log"
 PID_FILE = BASE_DIR / "bot.pid"
+SETTINGS_FILE = BASE_DIR / "data" / "settings.json"
+DASHBOARD_URL_FILE = BASE_DIR / "data" / ".dashboard_url"
 
 process_lock = threading.Lock()
 bot_process: subprocess.Popen | None = None
@@ -79,6 +83,29 @@ def on_open_log(icon: pystray.Icon, item: pystray.MenuItem) -> None:
     os.startfile(str(LOG_FILE))
 
 
+def dashboard_url() -> str:
+    """URL dashboard yang sedang hidup. Tray adalah proses terpisah dari bot,
+    jadi alamatnya dibaca dari file yang ditulis dashboard saat start."""
+    try:
+        stored = DASHBOARD_URL_FILE.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
+    except OSError:
+        pass
+
+    port = 8787
+    try:
+        settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        port = int(settings["dashboard"]["port"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return f"http://127.0.0.1:{port}"
+
+
+def on_open_dashboard(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+    webbrowser.open(dashboard_url())
+
+
 def on_exit(icon: pystray.Icon, item: pystray.MenuItem) -> None:
     stop_bot()
     icon.stop()
@@ -89,6 +116,7 @@ def main() -> None:
     menu = pystray.Menu(
         pystray.MenuItem("Sambung Kata Bot (Tray)", None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Buka Dashboard", on_open_dashboard),
         pystray.MenuItem("Restart Bot", on_restart),
         pystray.MenuItem("Buka Log (bot.log)", on_open_log),
         pystray.Menu.SEPARATOR,

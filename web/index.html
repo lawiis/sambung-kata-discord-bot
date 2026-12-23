@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sambung Kata · Panel Owner</title>
+<script>
+  /* Tema dipasang sebelum CSS pertama melukis, supaya tidak ada kedip warna salah
+     saat halaman dimuat. Preferensi tersimpan di localStorage browser ini saja. */
+  (function () {
+    var theme;
+    try {
+      var saved = localStorage.getItem('sk_theme');
+      theme = (saved === 'light' || saved === 'dark')
+        ? saved
+        : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    } catch (err) {
+      theme = 'light';
+    }
+    document.documentElement.dataset.theme = theme;
+  })();
+</script>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>❄</text></svg>">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<canvas id="snow" aria-hidden="true"></canvas>
+
+<div id="gate" class="gate" hidden>
+  <form class="gate-card" id="gate-form">
+    <div class="gate-mark" aria-hidden="true">❄</div>
+    <h1 class="gate-title">Panel Owner</h1>
+    <p class="gate-hint">
+      Masukkan token dashboard. Token tercetak di terminal saat bot dimulai,
+      atau tersimpan di <code>data/.dashboard_token</code>.
+    </p>
+    <input id="gate-token" type="password" autocomplete="off" spellcheck="false" placeholder="Token akses" required>
+    <button class="btn btn-primary btn-magnetic" type="submit" data-magnetic>Masuk</button>
+    <div class="gate-theme">
+      <button class="btn btn-outline btn-sm js-theme-toggle" type="button" aria-pressed="false">
+        <span class="theme-ico" aria-hidden="true">☾</span><span class="theme-label">Gelap</span>
+      </button>
+    </div>
+    <p class="gate-error" id="gate-error" hidden></p>
+  </form>
+</div>
+
+<div class="shell" id="shell" hidden>
+  <aside class="rail">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">❄</span>
+      <span class="brand-text">
+        <strong>Sambung Kata</strong>
+        <small>Panel Owner</small>
+      </span>
+    </div>
+
+    <nav class="nav" id="nav">
+      <a href="#/ringkasan" data-view="ringkasan"><span class="nav-ico" aria-hidden="true">✦</span>Ringkasan</a>
+      <a href="#/kamus" data-view="kamus"><span class="nav-ico" aria-hidden="true">❦</span>Kamus</a>
+      <a href="#/tambah" data-view="tambah"><span class="nav-ico" aria-hidden="true">✚</span>Tambah Kata</a>
+      <a href="#/penalaan" data-view="penalaan"><span class="nav-ico" aria-hidden="true">✧</span>Penalaan</a>
+      <a href="#/channel" data-view="channel"><span class="nav-ico" aria-hidden="true">❖</span>Channel Pribadi</a>
+      <a href="#/log" data-view="log"><span class="nav-ico" aria-hidden="true">☰</span>Log &amp; Aktivitas</a>
+    </nav>
+
+    <div class="rail-foot">
+      <div class="status-row">
+        <span class="dot" id="rail-dot"></span>
+        <span id="rail-status">menghubungkan…</span>
+      </div>
+      <div class="status-sub" id="rail-count">— kata</div>
+      <button class="btn btn-ghost btn-sm" id="btn-logout">Keluar</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="page-title">Ringkasan</h1>
+        <p id="page-sub" class="page-sub">Kondisi bot dan kamus saat ini.</p>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn btn-outline btn-sm btn-magnetic js-theme-toggle" type="button" data-magnetic aria-pressed="false" title="Ganti tema terang / gelap">
+          <span class="theme-ico" aria-hidden="true">☾</span><span class="theme-label">Gelap</span>
+        </button>
+        <span class="pill" id="pill-bot">—</span>
+        <button class="btn btn-outline btn-magnetic" id="btn-reload" data-magnetic>Muat ulang kamus</button>
+      </div>
+    </header>
+
+    <!-- RINGKASAN -->
+    <section class="view" data-view="ringkasan">
+      <div class="tiles" id="tiles"></div>
+
+      <div class="grid-2">
+        <article class="card">
+          <h2>Aksi cepat</h2>
+          <div class="quick">
+            <button class="btn btn-primary btn-magnetic" data-goto="#/tambah" data-magnetic>Tambah kata baru</button>
+            <button class="btn btn-outline btn-magnetic" data-goto="#/kamus" data-magnetic>Jelajah kamus</button>
+            <button class="btn btn-outline btn-magnetic" data-goto="#/penalaan" data-magnetic>Ubah setting bot</button>
+          </div>
+          <h2 class="mt">Server tempat bot berada</h2>
+          <ul class="plain" id="guild-list"><li class="empty">Belum ada data.</li></ul>
+        </article>
+
+        <article class="card">
+          <h2>Aktivitas terkini</h2>
+          <ul class="feed" id="feed"><li class="empty">Belum ada aktivitas.</li></ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- KAMUS -->
+    <section class="view" data-view="kamus" hidden>
+      <article class="card">
+        <h2>Cari di kamus</h2>
+        <div class="row">
+          <input id="w-q" class="grow" type="text" placeholder="Ketik huruf, mis. ks — kosongkan untuk jelajah semua" autocomplete="off" spellcheck="false">
+          <select id="w-mode" aria-label="Mode pencarian">
+            <option value="prefix">Awalan</option>
+            <option value="suffix">Akhiran</option>
+            <option value="contains">Mengandung</option>
+          </select>
+          <select id="w-sort" aria-label="Urutan hasil">
+            <option value="az">A–Z</option>
+            <option value="short">Terpendek</option>
+            <option value="long">Terpanjang</option>
+            <option value="hard">Tersulit</option>
+          </select>
+          <button class="btn btn-primary btn-magnetic" id="w-search" data-magnetic>Cari</button>
+        </div>
+
+        <div class="row split">
+          <p class="hint" id="w-summary">—</p>
+          <div class="row">
+            <button class="btn btn-outline btn-sm" id="w-prev">◀ Sebelumnya</button>
+            <span class="pager" id="w-pager">1 / 1</span>
+            <button class="btn btn-outline btn-sm" id="w-next">Berikutnya ▶</button>
+            <button class="btn btn-danger btn-sm" id="w-delete" disabled>Hapus terpilih</button>
+          </div>
+        </div>
+
+        <div class="wordgrid" id="w-list"></div>
+      </article>
+
+      <article class="card">
+        <h2>Cek satu kata</h2>
+        <p class="hint">Bandingkan kamus lokal dengan API <code>contek-sambung-kata</code>.</p>
+        <div class="row">
+          <input id="c-word" type="text" placeholder="mis. ksatria" autocomplete="off" spellcheck="false">
+          <button class="btn btn-outline btn-magnetic" id="c-check" data-magnetic>Cek</button>
+        </div>
+        <p class="result" id="c-result"></p>
+      </article>
+    </section>
+
+    <!-- TAMBAH KATA -->
+    <section class="view" data-view="tambah" hidden>
+      <article class="card">
+        <h2>Tambah satu kata</h2>
+        <div class="row">
+          <input id="a-single" class="grow" type="text" placeholder="ketik kata lalu tekan Enter" autocomplete="off" spellcheck="false">
+          <button class="btn btn-primary btn-magnetic" id="a-single-btn" data-magnetic>Tambahkan</button>
+        </div>
+        <p class="result" id="a-single-result"></p>
+      </article>
+
+      <article class="card">
+        <h2>Tambah massal</h2>
+        <p class="hint">
+          Tempel daftar kata — pisahkan dengan baris baru, koma, titik koma, atau spasi.
+          Hanya huruf <code>a–z</code> yang diterima; duplikat otomatis dilewati.
+        </p>
+        <textarea id="a-bulk" rows="9" spellcheck="false" placeholder="surga&#10;cemara, salju&#10;lonceng"></textarea>
+        <div class="row split">
+          <p class="hint" id="a-count">0 kata terdeteksi</p>
+          <div class="row">
+            <button class="btn btn-outline btn-magnetic" id="a-preview" data-magnetic>Periksa dulu</button>
+            <button class="btn btn-primary btn-magnetic" id="a-commit" data-magnetic disabled>Simpan ke kamus</button>
+          </div>
+        </div>
+
+        <div class="preview" id="a-preview-box" hidden>
+          <div class="preview-head">
+            <span class="tag tag-ok" id="p-fresh">0 baru</span>
+            <span class="tag tag-dup" id="p-dup">0 duplikat</span>
+            <span class="tag tag-bad" id="p-bad">0 tidak valid</span>
+          </div>
+          <details id="p-fresh-box"><summary>Lihat kata baru</summary><div class="chips" id="p-fresh-list"></div></details>
+          <details id="p-dup-box" hidden><summary>Lihat duplikat</summary><div class="chips" id="p-dup-list"></div></details>
+          <details id="p-bad-box" hidden><summary>Lihat yang ditolak</summary><div class="chips" id="p-bad-list"></div></details>
+        </div>
+      </article>
+
+      <article class="card">
+        <h2>Hapus kata</h2>
+        <p class="hint">Pisahkan beberapa kata dengan baris baru atau koma. Tindakan ini menulis ulang <code>data/kamus.json</code>.</p>
+        <textarea id="d-bulk" rows="4" spellcheck="false" placeholder="kataYangMauDihapus"></textarea>
+        <div class="row">
+          <button class="btn btn-danger btn-magnetic" id="d-commit" data-magnetic>Hapus dari kamus</button>
+        </div>
+        <p class="result" id="d-result"></p>
+      </article>
+    </section>
+
+    <!-- PENALAAN -->
+    <section class="view" data-view="penalaan" hidden>
+      <form id="settings-form">
+        <article class="card">
+          <h2>Pencarian &amp; hasil</h2>
+          <div class="fields">
+            <label>Kata per halaman di Discord
+              <input type="number" name="page_size" min="4" max="60" step="1">
+            </label>
+            <label>Mode bawaan
+              <select name="default_mode">
+                <option value="prefix">Awalan</option>
+                <option value="suffix">Akhiran</option>
+                <option value="contains">Mengandung</option>
+              </select>
+            </label>
+            <label>Urutan bawaan
+              <select name="default_sort">
+                <option value="az">A–Z</option>
+                <option value="short">Terpendek</option>
+                <option value="long">Terpanjang</option>
+                <option value="hard">Tersulit</option>
+              </select>
+            </label>
+            <label>Panjang huruf minimum
+              <input type="number" name="min_query_length" min="1" max="8" step="1">
+            </label>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>Perilaku bot</h2>
+          <div class="fields">
+            <label>Prefix command teks
+              <input type="text" name="command_prefix" maxlength="4" spellcheck="false">
+            </label>
+            <label class="check">
+              <input type="checkbox" name="auto_panel_on_ready">
+              <span>Kirim panel otomatis saat bot siap</span>
+            </label>
+            <label class="check">
+              <input type="checkbox" name="api_validation">
+              <span>Pakai API untuk <code>!cek</code></span>
+            </label>
+            <label class="wide">URL API validasi
+              <input type="text" name="api_url" spellcheck="false">
+            </label>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>Bobot urutan “Tersulit”</h2>
+          <p class="hint">
+            Kata yang berakhiran huruf ini diprioritaskan. Nilai dikirim langsung ke Rust core,
+            jadi hasil Discord dan dashboard tetap sama. Huruf yang dikosongkan bernilai 0.
+          </p>
+          <div class="weights" id="weights"></div>
+        </article>
+
+        <article class="card">
+          <h2>Tampilan embed</h2>
+          <div class="fields">
+            <label class="color">Warna panel
+              <input type="color" name="panel_color">
+            </label>
+            <label class="color">Warna hasil
+              <input type="color" name="result_color">
+            </label>
+            <label class="color">Warna “tidak ketemu”
+              <input type="color" name="empty_color">
+            </label>
+            <label class="wide">Judul panel
+              <input type="text" name="panel_title" maxlength="120">
+            </label>
+            <label class="wide">Isi panel
+              <textarea name="panel_description" rows="3"></textarea>
+            </label>
+            <label class="wide">Judul hasil <small>wajib memuat <code>{mode}</code> dan <code>{query}</code></small>
+              <input type="text" name="result_title" maxlength="160">
+            </label>
+            <label class="wide">Catatan saat hasil kosong
+              <input type="text" name="empty_hint" maxlength="400">
+            </label>
+            <label class="wide">Nama di footer panel
+              <input type="text" name="footer_credit" maxlength="120">
+            </label>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>Dashboard</h2>
+          <div class="fields">
+            <label>Host
+              <input type="text" name="dash_host" spellcheck="false">
+            </label>
+            <label>Port <small>berlaku setelah bot dimulai ulang</small>
+              <input type="number" name="dash_port" min="1024" max="65535" step="1">
+            </label>
+          </div>
+        </article>
+
+        <div class="sticky-actions">
+          <p class="hint" id="s-note">Perubahan langsung aktif tanpa restart bot.</p>
+          <div class="row">
+            <button type="button" class="btn btn-ghost" id="s-reset">Kembalikan ke bawaan</button>
+            <button type="submit" class="btn btn-primary btn-magnetic" data-magnetic>Simpan setting</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- CHANNEL -->
+    <section class="view" data-view="channel" hidden>
+      <article class="card">
+        <h2>Channel pribadi milik user</h2>
+        <p class="hint">Data dari <code>data/user_channels.json</code>. Menghapus di sini juga menghapus channel Discord-nya bila masih ada.</p>
+        <table class="table">
+          <thead><tr><th>User</th><th>User ID</th><th>Channel</th><th>Status</th><th></th></tr></thead>
+          <tbody id="ch-body"><tr><td colspan="5" class="empty">Memuat…</td></tr></tbody>
+        </table>
+      </article>
+    </section>
+
+    <!-- LOG -->
+    <section class="view" data-view="log" hidden>
+      <article class="card">
+        <h2>Aktivitas dashboard &amp; bot</h2>
+        <ul class="feed" id="log-feed"><li class="empty">Belum ada aktivitas.</li></ul>
+      </article>
+      <article class="card">
+        <div class="row split">
+          <h2>bot.log</h2>
+          <div class="row">
+            <label class="check inline"><input type="checkbox" id="log-auto"> <span>auto-refresh</span></label>
+            <button class="btn btn-outline btn-sm" id="log-refresh">Muat ulang</button>
+          </div>
+        </div>
+        <pre class="log" id="log-body">Memuat…</pre>
+      </article>
+    </section>
+  </main>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
