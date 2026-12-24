@@ -207,7 +207,17 @@ class BwCustomModal(discord.ui.Modal, title="Custom B&W Adjustment"):
             )
             return
         self.view_ref.custom = params
-        await self.view_ref.apply_preset(interaction, "Custom")
+        self.view_ref.preset = "Custom"
+        # Modal submit tidak mendukung defer(editing=True) — jawab cepat dengan
+        # placeholder lalu render di belakang.
+        try:
+            await interaction.response.edit_message(
+                content="⏳ Menyusun preview custom...", embed=None, attachments=[],
+                view=self.view_ref,
+            )
+        except discord.HTTPException:
+            pass
+        await self.view_ref._edit_preview(interaction, "Custom settings diterapkan")
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         msg = f"Modal gagal: `{type(error).__name__}`"
@@ -241,7 +251,6 @@ class BwStudioView(discord.ui.View):
         )
         self.preset_select.callback = self._preset_cb
         self.add_item(self.preset_select)
-
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
@@ -261,9 +270,10 @@ class BwStudioView(discord.ui.View):
 
     async def _edit_preview(self, interaction: discord.Interaction, updated: str) -> None:
         async with self._lock:
-            if not interaction.response.is_done():
+            is_component = interaction.type is discord.InteractionType.component
+            if is_component and not interaction.response.is_done():
                 try:
-                    await interaction.response.defer(editing=True, with_response=True)
+                    await interaction.response.defer()
                 except discord.HTTPException:
                     pass
             try:
@@ -296,8 +306,10 @@ class BwStudioView(discord.ui.View):
         self.preset = preset
         await self._edit_preview(interaction, f"Diperbarui ke preset: {preset}")
 
-    async def _preset_cb(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await self.apply_preset(interaction, select.values[0])
+    async def _preset_cb(self, interaction: discord.Interaction) -> None:
+        # Discord.py 2.7 memanggil callback item manual hanya dengan (interaction)
+        # dan interaction.data berupa dict payload mentah.
+        await self.apply_preset(interaction, interaction.data["values"][0])
 
     @discord.ui.button(label="Custom", emoji="🎛️", style=discord.ButtonStyle.secondary, custom_id="bw:custom")
     async def custom_button(self, interaction: discord.Interaction, button: discord.ui.Button):

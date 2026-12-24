@@ -5,6 +5,7 @@ import io
 import statistics
 import sys
 
+import discord
 from PIL import Image
 
 import image_studio as st
@@ -163,6 +164,45 @@ def test_view_wiring():
     msg2.author = Author()
     msg2.channel = Ch()
     assert asyncio.run(st.auto_open(msg2)) is False
+
+    # Regresi: callback select harus ber-arity 1 (discord.py 2.7 memanggilnya
+    # dengan (interaction) saja, data = dict) dan preset harus benar-benar berganti.
+    class FakeMsg2:
+        def __init__(self):
+            self.edits = []
+
+        async def edit(self, **kwargs):
+            self.edits.append(kwargs)
+
+    class FakeInt:
+        def __init__(self):
+            self.type = discord.InteractionType.component
+            self.data = {"component_type": 3, "custom_id": "bw:preset", "values": ["Noir"]}
+            self.response = FakeResp()
+            self.message = FakeMsg2()
+            self.user = Author()
+
+    class FakeResp:
+        def __init__(self):
+            self.deferred = None
+
+        def is_done(self):
+            return False
+
+        async def defer(self, **kwargs):
+            self.deferred = kwargs
+
+    import inspect
+
+    sig = inspect.signature(view.preset_select.callback)
+    assert len(sig.parameters) == 1, f"callback select arity salah: {sig}"
+    inter = FakeInt()
+    asyncio.run(view.preset_select.callback(inter))
+    assert view.preset == "Noir", view.preset
+    assert view.output[:8] == b"\x89PNG\r\n\x1a\n"
+    assert inter.message.edits and inter.message.edits[0]["attachments"] == []
+    assert inter.response.deferred == {}
+    print("PASS callback select: arity 1, preset berganti, preview di-render & pesan di-edit")
     print("PASS view wiring: 4 komponen, 7 opsi preset, preview dibuat, pesan tanpa foto diabaikan:", labels)
 
 
