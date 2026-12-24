@@ -140,6 +140,7 @@ def test_view_wiring():
 
     class Author:
         id = 42
+        display_name = "tester"
 
     msg = Msg()
     msg.attachments = [Att()]
@@ -202,6 +203,38 @@ def test_view_wiring():
     assert view.output[:8] == b"\x89PNG\r\n\x1a\n"
     assert inter.message.edits and inter.message.edits[0]["attachments"] == []
     assert inter.response.deferred == {}
+
+    # Regresi: Apply/Download harus publik (bukan ephemeral) dan preview
+    # panel ikut di-refresh lewat edit pesan.
+    class FakeFollowup:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, *a, **k):
+            self.sent.append(k)
+
+    class FakeInt2:
+        def __init__(self):
+            self.type = discord.InteractionType.component
+            self.data = {"component_type": 2, "custom_id": "bw:apply", "component_type_": 2}
+            self.response = FakeResp()
+            self.message = FakeMsg2()
+            self.followup = FakeFollowup()
+            self.user = Author()
+
+    view.preset = "Vintage"
+    btn_apply = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:apply")
+    btn_dl = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:download")
+    it2 = FakeInt2()
+    asyncio.run(btn_apply.callback(it2))
+    assert it2.response.deferred == {}
+    assert it2.message.edits, "Apply tidak me-refresh preview panel"
+    assert it2.followup.sent and it2.followup.sent[0]["ephemeral"] is False
+    assert it2.followup.sent[0]["file"].filename == "bw-edited.png"
+    it3 = FakeInt2()
+    asyncio.run(btn_dl.callback(it3))
+    assert it3.followup.sent and it3.followup.sent[0]["ephemeral"] is False
+    print("PASS apply/download: preview panel refresh, hasil dikirim publik (bukan ephemeral)")
     print("PASS callback select: arity 1, preset berganti, preview di-render & pesan di-edit")
     print("PASS view wiring: 4 komponen, 7 opsi preset, preview dibuat, pesan tanpa foto diabaikan:", labels)
 

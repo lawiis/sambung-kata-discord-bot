@@ -317,12 +317,12 @@ class BwStudioView(discord.ui.View):
 
     @discord.ui.button(label="Apply", emoji="✅", style=discord.ButtonStyle.success, custom_id="bw:apply")
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        # Render ulang dulu supaya preview panel dijamin sesuai preset terbaru.
+        await self._edit_preview(interaction, f"Diterapkan: {self.preset}")
         if self.output is None:
-            await self._edit_preview(interaction, "Siap")
-            if self.output is None:
-                await interaction.response.send_message("Belum ada hasil untuk di-apply.", ephemeral=True)
-                return
-        await interaction.response.send_message(
+            return
+        await interaction.followup.send(
             f"Hasil B&W Studio ({self.preset}) dari **{interaction.user.display_name}**:",
             file=discord.File(io.BytesIO(self.output), filename="bw-edited.png"),
             ephemeral=False,
@@ -330,15 +330,14 @@ class BwStudioView(discord.ui.View):
 
     @discord.ui.button(label="Download", emoji="⬇️", style=discord.ButtonStyle.primary, custom_id="bw:download")
     async def download_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self._edit_preview(interaction, f"Diunduh: {self.preset}")
         if self.output is None:
-            await self._edit_preview(interaction, "Siap")
-        if self.output is None:
-            await interaction.response.send_message("Belum ada hasil untuk diunduh.", ephemeral=True)
             return
-        await interaction.response.send_message(
-            "Hasil edit B&W Studio kamu:",
+        await interaction.followup.send(
+            "Hasil edit B&W Studio:",
             file=discord.File(io.BytesIO(self.output), filename="bw-edited.png"),
-            ephemeral=True,
+            ephemeral=False,
         )
 
 
