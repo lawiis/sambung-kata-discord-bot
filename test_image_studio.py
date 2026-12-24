@@ -1,6 +1,7 @@
-"""Tes B&W Studio: processing, preset, validasi, gambar rusak, batas ukuran/resolusi."""
+"""Tes B&W Studio: processing, custom settings, validasi, gambar rusak, batas ukuran/resolusi, alur UI."""
 
 import asyncio
+import inspect
 import io
 import statistics
 import sys
@@ -27,23 +28,30 @@ def png_bytes(im):
     return buf.getvalue()
 
 
-def test_presets():
+COMBOS = [
+    {"brightness": 105, "contrast": 125, "grain": 35, "sharpness": 120},
+    {"brightness": 88, "contrast": 215, "grain": 22, "sharpness": 170},
+    {"brightness": 100, "contrast": 140, "grain": 90, "sharpness": 95},
+    {"brightness": 115, "contrast": 92, "grain": 48, "sharpness": 55},
+    {"brightness": 120, "contrast": 75, "grain": 10, "sharpness": 45},
+    {"brightness": 92, "contrast": 265, "grain": 15, "sharpness": 230},
+    {"brightness": 0, "contrast": 0, "grain": 0, "sharpness": 0},
+    {"brightness": 200, "contrast": 300, "grain": 100, "sharpness": 300},
+]
+
+
+def test_render_combinations():
     data = png_bytes(make_photo())
-    outs = {}
-    for name in st.PRESET_ORDER:
-        params = st.params_for(name, st.DEFAULT_CUSTOM) if name != "Custom" else {**st.DEFAULT_CUSTOM, "fade": 0.0}
+    sigs = []
+    for params in COMBOS:
         out = st.render_bw(data, params)
-        assert out[:8] == b"\x89PNG\r\n\x1a\n", f"{name}: bukan PNG"
+        assert out[:8] == b"\x89PNG\r\n\x1a\n", "bukan PNG"
         im = Image.open(io.BytesIO(out))
-        assert im.mode == "L", f"{name}: bukan grayscale ({im.mode})"
-        outs[name] = out
-    # Setiap preset menghasilkan byte yang berbeda (karakter visual berbeda)
-    sigs = {k: (len(v), statistics.mean(Image.open(io.BytesIO(v)).getdata())) for k, v in outs.items()}
-    lens = [v[0] for v in sigs.values()]
-    assert len(set(lens)) >= len(lens) - 1, f"output preset terlalu identik: {sigs}"
-    means = [round(v[1], 2) for v in sigs.values()]
-    assert len(set(means)) >= 5, f"rata-rata luminance terlalu mirip: {means}"
-    print("PASS presets: 7 preset unik, semua PNG grayscale, mean:", means)
+        assert im.mode == "L", f"bukan grayscale ({im.mode})"
+        sigs.append((len(out), round(statistics.mean(im.tobytes()), 2)))
+    means = [s[1] for s in sigs[:6]]
+    assert len(set(means)) >= 5, f"karakter visual terlalu mirip: {means}"
+    print("PASS render: kombinasi custom berbeda -> output PNG grayscale berbeda:", means)
 
 
 def test_custom_validation():
@@ -60,12 +68,12 @@ def test_custom_validation():
 
 def test_corrupt():
     try:
-        st.render_bw(b"ini bukan gambar sama sekali", st.PRESETS["Noir"])
+        st.render_bw(b"ini bukan gambar sama sekali", st.DEFAULT_CUSTOM)
         raise AssertionError("corrupt image tidak dilempar BwError")
     except st.BwError as exc:
         print("PASS gambar rusak:", exc)
     try:
-        st.render_bw(b"", st.PRESETS["Noir"])
+        st.render_bw(b"", st.DEFAULT_CUSTOM)
         raise AssertionError("file kosong tidak dilempar BwError")
     except st.BwError:
         print("PASS file kosong ditolak")
@@ -98,7 +106,7 @@ def test_oversize():
 def test_overres():
     im = Image.new("L", (5000, 4200), 128)  # 21 MP
     try:
-        st.render_bw(png_bytes(im), st.PRESETS["Noir"])
+        st.render_bw(png_bytes(im), st.DEFAULT_CUSTOM)
         raise AssertionError("resolusi >20MP lolos")
     except st.BwError as exc:
         print("PASS >20MP ditolak:", exc)
@@ -110,11 +118,11 @@ def test_exif_and_alpha():
     ex[274] = 6  # rotate 90 CW
     buf = io.BytesIO()
     im.save(buf, "JPEG", exif=ex.tobytes())
-    out = st.render_bw(buf.getvalue(), {**st.PRESETS["Classic Film"], "grain": 0})
+    out = st.render_bw(buf.getvalue(), {**st.DEFAULT_CUSTOM, "grain": 0})
     o = Image.open(io.BytesIO(out))
     assert o.size == (40, 10), f"EXIF tidak diterapkan: {o.size}"
     rgba = Image.new("RGBA", (30, 30), (255, 0, 0, 128))
-    out2 = Image.open(io.BytesIO(st.render_bw(png_bytes(rgba), st.PRESETS["Vintage"])))
+    out2 = Image.open(io.BytesIO(st.render_bw(png_bytes(rgba), st.DEFAULT_CUSTOM)))
     assert out2.size == (30, 30) and out2.mode == "L"
     print("PASS EXIF orientation + alpha flattening")
 
@@ -153,35 +161,18 @@ def test_view_wiring():
     view = k["view"]
     assert isinstance(view, st.BwStudioView) and view.owner_id == 42
     assert view.output[:8] == b"\x89PNG\r\n\x1a\n"
-    labels = sorted(
-        getattr(c, "label", None) or getattr(c, "placeholder", None) or "?"
-        for c in view.children
-    )
-    assert len(view.children) == 4, view.children
-    assert len(view.preset_select.options) == 7
-    # teks pesan lain tanpa gambar tidak memicu studio
+    labels = sorted(getattr(c, "label", "?") for c in view.children)
+    assert labels == ["Apply", "Custom", "Download"], labels
+    assert not any(isinstance(c, discord.ui.Select) for c in view.children), "dropdown preset harus hilang"
+
     msg2 = Msg()
     msg2.attachments = []
     msg2.author = Author()
     msg2.channel = Ch()
     assert asyncio.run(st.auto_open(msg2)) is False
 
-    # Regresi: callback select harus ber-arity 1 (discord.py 2.7 memanggilnya
-    # dengan (interaction) saja, data = dict) dan preset harus benar-benar berganti.
-    class FakeMsg2:
-        def __init__(self):
-            self.edits = []
-
-        async def edit(self, **kwargs):
-            self.edits.append(kwargs)
-
-    class FakeInt:
-        def __init__(self):
-            self.type = discord.InteractionType.component
-            self.data = {"component_type": 3, "custom_id": "bw:preset", "values": ["Noir"]}
-            self.response = FakeResp()
-            self.message = FakeMsg2()
-            self.user = Author()
+    msg_edit_params = set(inspect.signature(discord.Message.edit).parameters)
+    resp_edit_params = set(inspect.signature(discord.InteractionResponse.edit_message).parameters)
 
     class FakeResp:
         def __init__(self):
@@ -193,26 +184,19 @@ def test_view_wiring():
         async def defer(self, **kwargs):
             self.deferred = kwargs
 
-    import inspect
+        async def edit_message(self, **kwargs):
+            self.edited_msg = kwargs
 
-    sig = inspect.signature(view.preset_select.callback)
-    assert len(sig.parameters) == 1, f"callback select arity salah: {sig}"
-    inter = FakeInt()
-    asyncio.run(view.preset_select.callback(inter))
-    assert view.preset == "Noir", view.preset
-    assert view.output[:8] == b"\x89PNG\r\n\x1a\n"
-    assert inter.message.edits and inter.message.edits[0]["attachments"]
-    assert inter.response.deferred == {}
+        async def send_message(self, *a, **kwargs):
+            self.sent_msg = kwargs
 
-    # Regresi: kwargs yang dipakai untuk Message.edit() harus valid sesuai
-    # signature discord.py asli (mis. tidak ada parameter file=).
-    edit_params = set(inspect.signature(discord.Message.edit).parameters)
-    for e in inter.message.edits:
-        bad = set(e) - edit_params
-        assert not bad, f"kwargs tidak ada di Message.edit: {bad}"
+    class FakeMsg2:
+        def __init__(self):
+            self.edits = []
 
-    # Regresi: Apply/Download harus publik (bukan ephemeral) dan preview
-    # panel ikut di-refresh lewat edit pesan.
+        async def edit(self, **kwargs):
+            self.edits.append(kwargs)
+
     class FakeFollowup:
         def __init__(self):
             self.sent = []
@@ -220,74 +204,63 @@ def test_view_wiring():
         async def send(self, *a, **k):
             self.sent.append(k)
 
-    class FakeInt2:
-        def __init__(self):
-            self.type = discord.InteractionType.component
-            self.data = {"component_type": 2, "custom_id": "bw:apply", "component_type_": 2}
+    class FakeInt:
+        def __init__(self, itype):
+            self.type = itype
+            self.data = {"custom_id": "bw:custom"}
             self.response = FakeResp()
             self.message = FakeMsg2()
             self.followup = FakeFollowup()
             self.user = Author()
 
-    view.preset = "Vintage"
-    btn_apply = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:apply")
-    btn_dl = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:download")
-    it2 = FakeInt2()
-    asyncio.run(btn_apply.callback(it2))
-    assert it2.response.deferred == {}
-    assert it2.message.edits, "Apply tidak me-refresh preview panel"
-    for e in it2.message.edits:
-        bad = set(e) - set(inspect.signature(discord.Message.edit).parameters)
-        assert not bad, f"kwargs tidak ada di Message.edit: {bad}"
-    assert it2.followup.sent and it2.followup.sent[0]["ephemeral"] is False
-    assert it2.followup.sent[0]["file"].filename == "bw-edited.png"
-    it3 = FakeInt2()
-    asyncio.run(btn_dl.callback(it3))
-    assert it3.followup.sent and it3.followup.sent[0]["ephemeral"] is False
-
-    # Regresi: jalur modal submit (placeholder edit_message + preview edit).
-    class FakeModalResp:
-        def __init__(self):
-            self.edited = []
-
-        def is_done(self):
-            return False
-
-        async def edit_message(self, **kwargs):
-            self.edited.append(kwargs)
-
-    class FakeModalInt:
-        def __init__(self):
-            self.type = discord.InteractionType.modal_submit
-            self.data = {"custom_id": "bw:custom"}
-            self.response = FakeModalResp()
-            self.message = FakeMsg2()
-            self.user = Author()
-
+    # Alur utama: submit modal custom → preview panel langsung berubah.
     modal = st.BwCustomModal(view)
     modal.contrast._value = "250"
     modal.grain._value = "70"
     modal.brightness._value = "90"
     modal.sharpness._value = "180"
-    mit = FakeModalInt()
+    before = view.output
+    mit = FakeInt(discord.InteractionType.modal_submit)
     asyncio.run(modal.on_submit(mit))
-    assert view.preset == "Custom" and view.custom["contrast"] == 250
-    resp_edit_params = set(inspect.signature(discord.InteractionResponse.edit_message).parameters)
-    msg_edit_params = set(inspect.signature(discord.Message.edit).parameters)
-    for e in mit.response.edited:
-        assert not set(e) - resp_edit_params, set(e) - resp_edit_params
-    assert mit.message.edits, "Modal tidak me-refresh preview"
+    assert view.custom == {"contrast": 250, "grain": 70, "brightness": 90, "sharpness": 180}
+    assert view.output != before, "preview tidak berubah setelah submit modal"
+    assert getattr(mit.response, "edited_msg", None), "modal tidak ACK placeholder"
+    assert not set(mit.response.edited_msg) - resp_edit_params
+    assert mit.message.edits, "modal tidak me-refresh preview panel"
     for e in mit.message.edits:
         assert not set(e) - msg_edit_params, set(e) - msg_edit_params
-    print("PASS modal submit: validasi masuk, placeholder + preview edit sesuai signature dpy")
-    print("PASS apply/download: preview panel refresh, hasil dikirim publik (bukan ephemeral)")
-    print("PASS callback select: arity 1, preset berganti, preview di-render & pesan di-edit")
-    print("PASS view wiring: 4 komponen, 7 opsi preset, preview dibuat, pesan tanpa foto diabaikan:", labels)
+    assert mit.message.edits[-1]["attachments"], "preview baru tidak dilampirkan"
+
+    # Submit modal dengan nilai invalid → pesan error, settings tidak berubah.
+    modal2 = st.BwCustomModal(view)
+    modal2.contrast._value = "999"
+    modal2.grain._value = "x"
+    modal2.brightness._value = "90"
+    modal2.sharpness._value = "180"
+    mit2 = FakeInt(discord.InteractionType.modal_submit)
+    asyncio.run(modal2.on_submit(mit2))
+    assert view.custom["contrast"] == 250, "settings berubah padahal input invalid"
+
+    # Apply & Download: publik + preview refresh.
+    btn_apply = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:apply")
+    btn_dl = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:download")
+    it2 = FakeInt(discord.InteractionType.component)
+    asyncio.run(btn_apply.callback(it2))
+    assert it2.response.deferred == {}
+    assert it2.message.edits, "Apply tidak me-refresh preview panel"
+    for e in it2.message.edits:
+        assert not set(e) - msg_edit_params, set(e) - msg_edit_params
+    assert it2.followup.sent and it2.followup.sent[0]["ephemeral"] is False
+    assert it2.followup.sent[0]["file"].filename == "bw-edited.png"
+    it3 = FakeInt(discord.InteractionType.component)
+    asyncio.run(btn_dl.callback(it3))
+    assert it3.followup.sent and it3.followup.sent[0]["ephemeral"] is False
+    print("PASS UI: 3 tombol tanpa dropdown, modal submit update preview live, apply/download publik")
 
 
 if __name__ == "__main__":
     fns = [
-        test_presets, test_custom_validation, test_corrupt, test_oversize,
+        test_render_combinations, test_custom_validation, test_corrupt, test_oversize,
         test_overres, test_exif_and_alpha, test_view_wiring,
     ]
     failed = 0
