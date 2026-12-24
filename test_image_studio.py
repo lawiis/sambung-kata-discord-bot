@@ -173,6 +173,7 @@ def test_view_wiring():
 
     msg_edit_params = set(inspect.signature(discord.Message.edit).parameters)
     resp_edit_params = set(inspect.signature(discord.InteractionResponse.edit_message).parameters)
+    followup_params = set(inspect.signature(discord.Webhook.send).parameters)
 
     class FakeResp:
         def __init__(self):
@@ -189,6 +190,9 @@ def test_view_wiring():
 
         async def send_message(self, *a, **kwargs):
             self.sent_msg = kwargs
+
+        async def send_modal(self, modal):
+            self.sent_modal = modal
 
     class FakeMsg2:
         def __init__(self):
@@ -213,7 +217,8 @@ def test_view_wiring():
             self.followup = FakeFollowup()
             self.user = Author()
 
-    # Alur utama: submit modal custom → preview panel langsung berubah.
+    # Alur utama: submit modal custom → render → foto dikirim sebagai PESAN BARU
+    # dengan tombol konfirmasi (bukan edit pesan panel).
     modal = st.BwCustomModal(view)
     modal.contrast._value = "250"
     modal.grain._value = "70"
@@ -223,13 +228,19 @@ def test_view_wiring():
     mit = FakeInt(discord.InteractionType.modal_submit)
     asyncio.run(modal.on_submit(mit))
     assert view.custom == {"contrast": 250, "grain": 70, "brightness": 90, "sharpness": 180}
-    assert view.output != before, "preview tidak berubah setelah submit modal"
+    assert view.output != before, "output tidak berubah setelah submit modal"
     assert getattr(mit.response, "edited_msg", None), "modal tidak ACK placeholder"
     assert not set(mit.response.edited_msg) - resp_edit_params
-    assert mit.message.edits, "modal tidak me-refresh preview panel"
-    for e in mit.message.edits:
-        assert not set(e) - msg_edit_params, set(e) - msg_edit_params
-    assert mit.message.edits[-1]["attachments"], "preview baru tidak dilampirkan"
+    assert not mit.message.edits, "panel tidak boleh di-edit; hasil harus jadi pesan baru"
+    assert len(mit.followup.sent) == 1, "hasil render tidak dikirim sebagai pesan baru"
+    sent = mit.followup.sent[0]
+    assert not set(sent) - followup_params, set(sent) - followup_params
+    assert sent["file"].filename == "bw-preview.png"
+    assert isinstance(sent["view"], st.BwResultView), "pesan baru harus punya view konfirmasi"
+    assert "konfirmasi" in sent["content"].lower()
+    res_labels = sorted(getattr(c, "label", "?") for c in sent["view"].children)
+    assert res_labels == ["Apply", "Customize lagi", "Download"], res_labels
+    assert sent["ephemeral"] is False, "panel auto-detect harus publik"
 
     # Submit modal dengan nilai invalid → pesan error, settings tidak berubah.
     modal2 = st.BwCustomModal(view)
@@ -241,21 +252,34 @@ def test_view_wiring():
     asyncio.run(modal2.on_submit(mit2))
     assert view.custom["contrast"] == 250, "settings berubah padahal input invalid"
 
-    # Apply & Download: publik + preview refresh.
+    # Tombol konfirmasi pada pesan hasil: Apply / Download / Customize lagi.
+    rview = mit.followup.sent[0]["view"]
+    rbtn_apply = next(c for c in rview.children if getattr(c, "custom_id", None) == "bwres:apply")
+    rbtn_custom = next(c for c in rview.children if getattr(c, "custom_id", None) == "bwres:custom")
+    rit = FakeInt(discord.InteractionType.component)
+    asyncio.run(rbtn_apply.callback(rit))
+    assert rit.response.deferred == {}
+    assert not rit.message.edits, "konfirmasi Apply tidak boleh mengedit pesan"
+    assert rit.followup.sent and rit.followup.sent[0]["ephemeral"] is False
+    assert rit.followup.sent[0]["file"].filename == "bw-edited.png"
+    rit2 = FakeInt(discord.InteractionType.component)
+    asyncio.run(rbtn_custom.callback(rit2))
+    assert isinstance(getattr(rit2.response, "sent_modal", None), st.BwCustomModal), \
+        "Customize lagi harus membuka modal"
+
+    # Apply & Download pada panel utama: publik, tanpa edit pesan.
     btn_apply = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:apply")
     btn_dl = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:download")
     it2 = FakeInt(discord.InteractionType.component)
     asyncio.run(btn_apply.callback(it2))
     assert it2.response.deferred == {}
-    assert it2.message.edits, "Apply tidak me-refresh preview panel"
-    for e in it2.message.edits:
-        assert not set(e) - msg_edit_params, set(e) - msg_edit_params
+    assert not it2.message.edits, "Apply tidak boleh mengedit pesan panel"
     assert it2.followup.sent and it2.followup.sent[0]["ephemeral"] is False
     assert it2.followup.sent[0]["file"].filename == "bw-edited.png"
     it3 = FakeInt(discord.InteractionType.component)
     asyncio.run(btn_dl.callback(it3))
     assert it3.followup.sent and it3.followup.sent[0]["ephemeral"] is False
-    print("PASS UI: 3 tombol tanpa dropdown, modal submit update preview live, apply/download publik")
+    print("PASS UI: modal -> pesan baru + konfirmasi (Apply/Download/Customize lagi), apply/download publik")
 
 
 def test_output_size_cap():

@@ -1,7 +1,8 @@
 """B&W Studio — pengeditan foto hitam-putih bergaya film untuk Sambung Kata bot.
 
 Menangani image processing (Pillow), custom settings (modal Discord),
-panel interaktif (view), preview live, apply, dan download.
+panel interaktif (view), preview live sebagai pesan baru + konfirmasi,
+apply, dan download.
 """
 
 from __future__ import annotations
@@ -147,15 +148,72 @@ def _embed(settings: dict[str, int], source_name: str, updated: str) -> discord.
         description=(
             f"Sumber: `{source_name[:50] or 'foto'}`\n"
             f"Brightness **{settings['brightness']}** · Contrast **{settings['contrast']}** · "
-            f"Grain **{settings['grain']}** · Sharpness **{settings['sharpness']}**\n"
-            f"Tekan **Custom** untuk mengubah efek — preview langsung diperbarui tiap submit."
+            f"Grain **{settings['grain']}** · Sharpness **{settings['sharpness']}**"
         ),
         color=discord.Color.dark_grey(),
         timestamp=discord.utils.utcnow(),
     )
     e.set_image(url="attachment://bw-preview.png")
-    e.set_footer(text=f"{updated} · Panel khusus untuk uploader · timeout 10 menit")
+    e.set_footer(text=updated)
     return e
+
+
+def _confirm_text() -> str:
+    return (
+        "Ini hasil render terbaru. **Konfirmasi:** tekan ✅ **Apply** kalau puas "
+        "(hasil dikirim ke channel), ⬇️ **Download** untuk ambil filenya, "
+        "atau 🎛️ **Customize lagi** kalau mau ubah efek."
+    )
+
+
+async def _send_error(interaction: discord.Interaction, text: str) -> None:
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+class BwResultView(discord.ui.View):
+    """Pesan konfirmasi untuk satu hasil render: Apply / Download / Customize lagi."""
+
+    def __init__(self, studio: "BwStudioView"):
+        super().__init__(timeout=600)
+        self.studio = studio
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.studio.owner_id:
+            await interaction.response.send_message(
+                "Konfirmasi ini hanya untuk user yang mengunggah fotonya.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        traceback.print_exc()
+        await _send_error(interaction, f"⚠️ B&W Studio error: `{type(error).__name__}: {error}`"[:500])
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        try:
+            await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
+
+    @discord.ui.button(label="Apply", emoji="✅", style=discord.ButtonStyle.success, custom_id="bwres:apply")
+    async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.studio.send_final(interaction)
+
+    @discord.ui.button(label="Download", emoji="⬇️", style=discord.ButtonStyle.primary, custom_id="bwres:download")
+    async def download_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.studio.send_final(interaction, label="Hasil edit B&W Studio:")
+
+    @discord.ui.button(label="Customize lagi", emoji="🎛️", style=discord.ButtonStyle.secondary, custom_id="bwres:custom")
+    async def custom_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(BwCustomModal(self.studio))
 
 
 class BwCustomModal(discord.ui.Modal, title="Custom B&W Effect"):
@@ -197,36 +255,28 @@ class BwCustomModal(discord.ui.Modal, title="Custom B&W Effect"):
             )
             return
         self.view_ref.custom = params
-        # ACK cepat dengan placeholder, lalu render + update preview live.
+        # ACK cepat dengan placeholder, lalu render dan kirim hasil sebagai
+        # pesan baru (bukan edit pesan panel).
         try:
             await interaction.response.edit_message(
-                content="⏳ Menyusun preview dari pengaturan baru...",
-                embed=None,
-                attachments=[],
-                view=self.view_ref,
+                content="⏳ Merender efek baru...", embed=None, attachments=[], view=self.view_ref
             )
         except discord.HTTPException:
             pass
-        await self.view_ref.refresh(interaction, "Perubahan custom diterapkan")
+        await self.view_ref.render_and_deliver(interaction)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         traceback.print_exc()
-        msg = f"⚠️ Modal gagal: `{type(error).__name__}: {error}`"[:500]
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
-            else:
-                await interaction.response.send_message(msg, ephemeral=True)
-        except discord.HTTPException:
-            pass
+        await _send_error(interaction, f"⚠️ Modal gagal: `{type(error).__name__}: {error}`"[:500])
 
 
 class BwStudioView(discord.ui.View):
-    def __init__(self, owner_id: int, source: bytes, source_name: str):
+    def __init__(self, owner_id: int, source: bytes, source_name: str, *, ephemeral: bool = True):
         super().__init__(timeout=600)
         self.owner_id = owner_id
         self.source = source
         self.source_name = source_name
+        self.ephemeral = ephemeral
         self.custom = dict(DEFAULT_CUSTOM)
         self.output: Optional[bytes] = None
         self._lock = asyncio.Lock()
@@ -241,18 +291,8 @@ class BwStudioView(discord.ui.View):
         return True
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
-        # Jangan biarkan interaksi mati diam-diam: cetak traceback ke terminal
-        # dan beri tahu user lewat pesan ephemeral.
         traceback.print_exc()
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.defer(ephemeral=True, thinking=True)
-            await interaction.followup.send(
-                f"⚠️ B&W Studio error: `{type(error).__name__}: {error}`"[:500],
-                ephemeral=True,
-            )
-        except discord.HTTPException:
-            pass
+        await _send_error(interaction, f"⚠️ B&W Studio error: `{type(error).__name__}: {error}`"[:500])
 
     async def on_timeout(self) -> None:
         for child in self.children:
@@ -262,62 +302,53 @@ class BwStudioView(discord.ui.View):
         except discord.HTTPException:
             pass
 
-    async def refresh(self, interaction: discord.Interaction, updated: str) -> None:
-        """Render ulang dengan settings terkini lalu update preview di panel."""
+    async def render_and_deliver(self, interaction: discord.Interaction) -> None:
+        """Render settings terkini lalu kirim hasilnya sebagai pesan baru + konfirmasi."""
         async with self._lock:
-            if interaction.type is discord.InteractionType.component and not interaction.response.is_done():
-                try:
-                    await interaction.response.defer()
-                except discord.HTTPException:
-                    pass
             loop = asyncio.get_running_loop()
             t0 = loop.time()
             try:
                 self.output = await render_bw_async(self.source, dict(self.custom))
-            except BwError as exc:
-                try:
-                    await interaction.message.edit(
-                        content=f"⚠️ {exc}", embed=None, attachments=[], view=None
-                    )
-                except discord.HTTPException:
-                    pass
-                return
             except Exception as exc:
                 traceback.print_exc()
-                try:
-                    await interaction.message.edit(
-                        content=f"⚠️ Gagal memproses gambar: `{type(exc).__name__}`",
-                        embed=None,
-                        attachments=[],
-                        view=None,
-                    )
-                except discord.HTTPException:
-                    pass
+                await _send_error(
+                    interaction,
+                    f"⚠️ Gagal memproses gambar: `{type(exc).__name__}: {exc}`"[:500],
+                )
                 return
-            file = discord.File(io.BytesIO(self.output), filename="bw-preview.png")
-            embed = _embed(self.custom, self.source_name, updated)
             print(
                 f"[B&W] render {self.custom} selesai dalam {loop.time() - t0:.2f}s "
                 f"({len(self.output) / 1024:.0f} KB) untuk {self.source_name}"
             )
-            try:
-                # Message.edit() tidak menerima file= — attachment lewat attachments=.
-                await interaction.message.edit(content=None, embed=embed, attachments=[file])
-            except discord.NotFound:
-                self.stop()
-            except Exception:
-                # Jangan telan error diam-diam: cetak traceback dan kirim
-                # preview lewat followup supaya user tetap dapat hasilnya.
-                traceback.print_exc()
+        embed = _embed(self.custom, self.source_name, "Hasil render terbaru")
+        try:
+            await interaction.followup.send(
+                content=_confirm_text(),
+                embed=embed,
+                file=discord.File(io.BytesIO(self.output), filename="bw-preview.png"),
+                view=BwResultView(self),
+                ephemeral=self.ephemeral,
+            )
+        except discord.HTTPException:
+            traceback.print_exc()
+
+    async def send_final(self, interaction: discord.Interaction, *, label: Optional[str] = None) -> None:
+        """Kirim hasil akhir (bw-edited.png) ke channel sebagai pesan publik."""
+        await interaction.response.defer()
+        if self.output is None:
+            async with self._lock:
                 try:
-                    await interaction.followup.send(
-                        content="Preview terbaru:",
-                        embed=embed,
-                        file=discord.File(io.BytesIO(self.output), filename="bw-preview.png"),
-                        ephemeral=True,
-                    )
-                except discord.HTTPException:
-                    pass
+                    self.output = await render_bw_async(self.source, dict(self.custom))
+                except Exception as exc:
+                    traceback.print_exc()
+                    await _send_error(interaction, f"⚠️ Gagal memproses gambar: `{exc}`"[:500])
+                    return
+        text = label or f"Hasil B&W Studio dari **{interaction.user.display_name}**:"
+        await interaction.followup.send(
+            text,
+            file=discord.File(io.BytesIO(self.output), filename="bw-edited.png"),
+            ephemeral=False,
+        )
 
     @discord.ui.button(label="Custom", emoji="🎛️", style=discord.ButtonStyle.secondary, custom_id="bw:custom")
     async def custom_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -325,27 +356,11 @@ class BwStudioView(discord.ui.View):
 
     @discord.ui.button(label="Apply", emoji="✅", style=discord.ButtonStyle.success, custom_id="bw:apply")
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
-        await self.refresh(interaction, f"Diterapkan ke channel")
-        if self.output is None:
-            return
-        await interaction.followup.send(
-            f"Hasil B&W Studio dari **{interaction.user.display_name}**:",
-            file=discord.File(io.BytesIO(self.output), filename="bw-edited.png"),
-            ephemeral=False,
-        )
+        await self.send_final(interaction)
 
     @discord.ui.button(label="Download", emoji="⬇️", style=discord.ButtonStyle.primary, custom_id="bw:download")
     async def download_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
-        await self.refresh(interaction, "Diunduh")
-        if self.output is None:
-            return
-        await interaction.followup.send(
-            "Hasil edit B&W Studio:",
-            file=discord.File(io.BytesIO(self.output), filename="bw-edited.png"),
-            ephemeral=False,
-        )
+        await self.send_final(interaction, label="Hasil edit B&W Studio:")
 
 
 # ---------------------------------------------------------------- entry points
@@ -367,9 +382,9 @@ async def open_from_attachment(
             f"⚠️ Gagal memproses gambar: `{type(exc).__name__}`", ephemeral=True
         )
         return
-    view = BwStudioView(interaction.user.id, data, att.filename or "foto")
+    view = BwStudioView(interaction.user.id, data, att.filename or "foto", ephemeral=ephemeral)
     view.output = preview
-    embed = _embed(view.custom, view.source_name, "Preview awal")
+    embed = _embed(view.custom, view.source_name, "Preview awal · tekan Custom untuk atur efek")
     await interaction.followup.send(
         embed=embed, file=discord.File(io.BytesIO(preview), filename="bw-preview.png"),
         view=view, ephemeral=ephemeral,
@@ -392,9 +407,9 @@ async def auto_open(message: discord.Message) -> bool:
         return True
     except Exception:
         return False
-    view = BwStudioView(message.author.id, data, att.filename or "foto")
+    view = BwStudioView(message.author.id, data, att.filename or "foto", ephemeral=False)
     view.output = preview
-    embed = _embed(view.custom, view.source_name, "Preview awal")
+    embed = _embed(view.custom, view.source_name, "Preview awal · tekan Custom untuk atur efek")
     try:
         await message.reply(
             "📷 **B&W Studio** — foto terdeteksi, ini preview hitam-putih:",
