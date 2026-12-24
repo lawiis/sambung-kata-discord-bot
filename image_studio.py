@@ -260,6 +260,22 @@ class BwStudioView(discord.ui.View):
             return False
         return True
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        # Jangan biarkan interaksi mati diam-diam: cetak traceback ke terminal
+        # dan beri tahu user lewat pesan ephemeral.
+        import traceback
+
+        traceback.print_exc()
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True, thinking=True)
+            await interaction.followup.send(
+                f"⚠️ B&W Studio error: `{type(error).__name__}: {error}`"[:500],
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            pass
+
     async def on_timeout(self) -> None:
         for child in self.children:
             child.disabled = True  # type: ignore[attr-defined]
@@ -310,9 +326,16 @@ class BwStudioView(discord.ui.View):
         await self._edit_preview(interaction, f"Diperbarui ke preset: {preset}")
 
     async def _preset_cb(self, interaction: discord.Interaction) -> None:
+        # ACK secepat mungkin (di luar lock & sebelum render) supaya Discord
+        # tidak menganggap bot "didn't respond in time".
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException:
+            pass
         # Discord.py 2.7 memanggil callback item manual hanya dengan (interaction)
         # dan interaction.data berupa dict payload mentah.
-        await self.apply_preset(interaction, interaction.data["values"][0])
+        values = (interaction.data or {}).get("values") or [self.preset]
+        await self.apply_preset(interaction, values[0])
 
     @discord.ui.button(label="Custom", emoji="🎛️", style=discord.ButtonStyle.secondary, custom_id="bw:custom")
     async def custom_button(self, interaction: discord.Interaction, button: discord.ui.Button):
