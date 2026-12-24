@@ -17,6 +17,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 import dashboard
+import image_studio
 from config import DEFAULT_WEIGHTS, get_settings
 
 load_dotenv()
@@ -1034,6 +1035,15 @@ async def slash_add_word(interaction: discord.Interaction, kata: str):
     await interaction.response.send_message(msg, ephemeral=True)
 
 
+@bot.tree.command(name="bw", description="Edit foto menjadi hitam-putih bergaya film (B&W Studio)")
+@app_commands.describe(foto="Foto yang mau diproses (JPG/PNG/WebP, maks 8 MB, maks 20 MP)")
+async def slash_bw(interaction: discord.Interaction, foto: discord.Attachment):
+    try:
+        await image_studio.open_from_attachment(interaction, foto, ephemeral=True)
+    except discord.HTTPException as exc:
+        print(f"[WARN] B&W Studio gagal merespons interaksi: {exc}")
+
+
 @bot.command(name="pengaturan", aliases=["setting", "settings", "set"])
 async def settings_command(ctx: commands.Context):
     state = get_user_state(ctx.author.id)
@@ -1397,6 +1407,13 @@ async def on_message(message: discord.Message):
     state = get_user_state(message.author.id)
     parsed = parse_query(message.content, state["mode"])
     if parsed is None:
+        if message.attachments:
+            # Perintah dan pencarian teks sudah dicek duluan di atas; sisanya
+            # hanya foto tanpa query → buka B&W Studio untuk uploader-nya.
+            try:
+                await image_studio.auto_open(message)
+            except Exception as exc:
+                print(f"[WARN] B&W Studio auto-detect gagal: {exc}")
         return
 
     if not word_count():
