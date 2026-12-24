@@ -95,8 +95,21 @@ def render_bw(data: bytes, params: dict[str, Any]) -> bytes:
     g = ImageEnhance.Sharpness(g).enhance(params["sharpness"] / 100)
 
     buf = io.BytesIO()
-    g.save(buf, "PNG", optimize=True)
-    return buf.getvalue()
+    # Tanpa optimize=True: encode PNG optimize bisa puluhan detik untuk foto
+    # beresolusi besar dan membuat preview terlihat "stuck loading".
+    g.save(buf, "PNG")
+    out = buf.getvalue()
+    # PNG foto ber-noise buruk kompresinya; jaga hasil tetap di bawah batas
+    # upload Discord (8 MB) dengan downscale bertahap bila perlu.
+    scale = 1.0
+    while len(out) > 7_500_000 and scale > 0.3:
+        scale *= 0.75
+        smaller = g.copy()
+        smaller.thumbnail((max(1, int(g.width * scale)), max(1, int(g.height * scale))))
+        buf = io.BytesIO()
+        smaller.save(buf, "PNG")
+        out = buf.getvalue()
+    return out
 
 
 async def render_bw_async(data: bytes, params: dict[str, Any]) -> bytes:
@@ -257,6 +270,8 @@ class BwStudioView(discord.ui.View):
                     await interaction.response.defer()
                 except discord.HTTPException:
                     pass
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
             try:
                 self.output = await render_bw_async(self.source, dict(self.custom))
             except BwError as exc:
@@ -268,6 +283,7 @@ class BwStudioView(discord.ui.View):
                     pass
                 return
             except Exception as exc:
+                traceback.print_exc()
                 try:
                     await interaction.message.edit(
                         content=f"⚠️ Gagal memproses gambar: `{type(exc).__name__}`",
@@ -280,13 +296,28 @@ class BwStudioView(discord.ui.View):
                 return
             file = discord.File(io.BytesIO(self.output), filename="bw-preview.png")
             embed = _embed(self.custom, self.source_name, updated)
+            print(
+                f"[B&W] render {self.custom} selesai dalam {loop.time() - t0:.2f}s "
+                f"({len(self.output) / 1024:.0f} KB) untuk {self.source_name}"
+            )
             try:
                 # Message.edit() tidak menerima file= — attachment lewat attachments=.
                 await interaction.message.edit(content=None, embed=embed, attachments=[file])
             except discord.NotFound:
                 self.stop()
-            except discord.HTTPException:
-                pass
+            except Exception:
+                # Jangan telan error diam-diam: cetak traceback dan kirim
+                # preview lewat followup supaya user tetap dapat hasilnya.
+                traceback.print_exc()
+                try:
+                    await interaction.followup.send(
+                        content="Preview terbaru:",
+                        embed=embed,
+                        file=discord.File(io.BytesIO(self.output), filename="bw-preview.png"),
+                        ephemeral=True,
+                    )
+                except discord.HTTPException:
+                    pass
 
     @discord.ui.button(label="Custom", emoji="🎛️", style=discord.ButtonStyle.secondary, custom_id="bw:custom")
     async def custom_button(self, interaction: discord.Interaction, button: discord.ui.Button):

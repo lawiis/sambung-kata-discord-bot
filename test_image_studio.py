@@ -258,10 +258,19 @@ def test_view_wiring():
     print("PASS UI: 3 tombol tanpa dropdown, modal submit update preview live, apply/download publik")
 
 
+def test_output_size_cap():
+    rng = __import__("random").Random(7)
+    im = Image.frombytes("RGB", (4000, 3000), bytes(rng.randrange(256) for _ in range(4000 * 3000 * 3)))
+    out = st.render_bw(png_bytes(im), {**st.DEFAULT_CUSTOM, "grain": 100})
+    assert len(out) <= 8 * 1024 * 1024, f"hasil {len(out) / 1048576:.1f} MB melebihi batas upload Discord"
+    assert out[:8] == b"\x89PNG\r\n\x1a\n"
+    print("PASS output cap: PNG 12MP ber-noise dipangkas <= 8MB:", round(len(out) / 1048576, 2), "MB")
+
+
 if __name__ == "__main__":
     fns = [
         test_render_combinations, test_custom_validation, test_corrupt, test_oversize,
-        test_overres, test_exif_and_alpha, test_view_wiring,
+        test_overres, test_exif_and_alpha, test_output_size_cap, test_view_wiring,
     ]
     failed = 0
     for fn in fns:
