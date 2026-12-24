@@ -296,7 +296,10 @@ class BwStudioView(discord.ui.View):
             file = discord.File(io.BytesIO(self.output), filename="bw-preview.png")
             embed = _embed(self.preset, params_for(self.preset, self.custom), self.source_name, updated)
             try:
-                await interaction.message.edit(content=None, embed=embed, file=file, attachments=[])
+                # Message.edit() tidak menerima file= — attachment lewat attachments=.
+                await interaction.message.edit(
+                    content=None, embed=embed, attachments=[file]
+                )
             except discord.NotFound:
                 self.stop()
             except discord.HTTPException:

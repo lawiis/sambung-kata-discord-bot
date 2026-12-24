@@ -201,8 +201,15 @@ def test_view_wiring():
     asyncio.run(view.preset_select.callback(inter))
     assert view.preset == "Noir", view.preset
     assert view.output[:8] == b"\x89PNG\r\n\x1a\n"
-    assert inter.message.edits and inter.message.edits[0]["attachments"] == []
+    assert inter.message.edits and inter.message.edits[0]["attachments"]
     assert inter.response.deferred == {}
+
+    # Regresi: kwargs yang dipakai untuk Message.edit() harus valid sesuai
+    # signature discord.py asli (mis. tidak ada parameter file=).
+    edit_params = set(inspect.signature(discord.Message.edit).parameters)
+    for e in inter.message.edits:
+        bad = set(e) - edit_params
+        assert not bad, f"kwargs tidak ada di Message.edit: {bad}"
 
     # Regresi: Apply/Download harus publik (bukan ephemeral) dan preview
     # panel ikut di-refresh lewat edit pesan.
@@ -229,11 +236,50 @@ def test_view_wiring():
     asyncio.run(btn_apply.callback(it2))
     assert it2.response.deferred == {}
     assert it2.message.edits, "Apply tidak me-refresh preview panel"
+    for e in it2.message.edits:
+        bad = set(e) - set(inspect.signature(discord.Message.edit).parameters)
+        assert not bad, f"kwargs tidak ada di Message.edit: {bad}"
     assert it2.followup.sent and it2.followup.sent[0]["ephemeral"] is False
     assert it2.followup.sent[0]["file"].filename == "bw-edited.png"
     it3 = FakeInt2()
     asyncio.run(btn_dl.callback(it3))
     assert it3.followup.sent and it3.followup.sent[0]["ephemeral"] is False
+
+    # Regresi: jalur modal submit (placeholder edit_message + preview edit).
+    class FakeModalResp:
+        def __init__(self):
+            self.edited = []
+
+        def is_done(self):
+            return False
+
+        async def edit_message(self, **kwargs):
+            self.edited.append(kwargs)
+
+    class FakeModalInt:
+        def __init__(self):
+            self.type = discord.InteractionType.modal_submit
+            self.data = {"custom_id": "bw:custom"}
+            self.response = FakeModalResp()
+            self.message = FakeMsg2()
+            self.user = Author()
+
+    modal = st.BwCustomModal(view)
+    modal.contrast._value = "250"
+    modal.grain._value = "70"
+    modal.brightness._value = "90"
+    modal.sharpness._value = "180"
+    mit = FakeModalInt()
+    asyncio.run(modal.on_submit(mit))
+    assert view.preset == "Custom" and view.custom["contrast"] == 250
+    resp_edit_params = set(inspect.signature(discord.InteractionResponse.edit_message).parameters)
+    msg_edit_params = set(inspect.signature(discord.Message.edit).parameters)
+    for e in mit.response.edited:
+        assert not set(e) - resp_edit_params, set(e) - resp_edit_params
+    assert mit.message.edits, "Modal tidak me-refresh preview"
+    for e in mit.message.edits:
+        assert not set(e) - msg_edit_params, set(e) - msg_edit_params
+    print("PASS modal submit: validasi masuk, placeholder + preview edit sesuai signature dpy")
     print("PASS apply/download: preview panel refresh, hasil dikirim publik (bukan ephemeral)")
     print("PASS callback select: arity 1, preset berganti, preview di-render & pesan di-edit")
     print("PASS view wiring: 4 komponen, 7 opsi preset, preview dibuat, pesan tanpa foto diabaikan:", labels)
