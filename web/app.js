@@ -618,6 +618,10 @@
     f.empty_color.value = s.embed.empty_color;
     f.dash_host.value = s.dashboard.host;
     f.dash_port.value = s.dashboard.port;
+    const conv = s.converter || {};
+    f.conv_enabled.checked = conv.enabled !== false;
+    f.conv_max_mb.value = conv.max_mb ?? 10;
+    f.conv_quality.value = conv.quality ?? 90;
     buildWeights(s.difficulty_weights);
   }
 
@@ -653,6 +657,11 @@
         empty_color: f.empty_color.value,
       },
       dashboard: { host: f.dash_host.value.trim(), port: parseInt(f.dash_port.value, 10) },
+      converter: {
+        enabled: f.conv_enabled.checked,
+        max_mb: parseInt(f.conv_max_mb.value, 10),
+        quality: parseInt(f.conv_quality.value, 10),
+      },
     };
   }
 

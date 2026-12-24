@@ -50,6 +50,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "empty_hint": "Tips: coba mode Mengandung (cari:kata) atau periksa data/kamus.json.",
         "footer_credit": "Sambung Kata Helper",
     },
+    "converter": {
+        "enabled": True,
+        "max_mb": 10,
+        "quality": 90,
+    },
     "dashboard": {
         "host": "127.0.0.1",
         "port": 8787,
@@ -200,6 +205,32 @@ def validate(raw: Any) -> tuple[dict[str, Any], list[str]]:
                         continue
                     cleaned_embed[key] = value
             out["embed"] = cleaned_embed
+
+    if "converter" in raw:
+        conv = raw["converter"]
+        if not isinstance(conv, dict):
+            errors.append("`converter` harus berupa object.")
+        else:
+            cleaned_conv = _clone(out["converter"])
+            for key, value in conv.items():
+                if key not in cleaned_conv:
+                    errors.append(f"Field converter `{key}` tidak dikenal.")
+                elif key == "enabled":
+                    if not isinstance(value, bool):
+                        errors.append("`converter.enabled` harus true/false.")
+                    else:
+                        cleaned_conv[key] = value
+                elif key == "max_mb":
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not float(value).is_integer() or not 1 <= int(value) <= 25:
+                        errors.append("`converter.max_mb` harus bilangan bulat 1-25.")
+                    else:
+                        cleaned_conv[key] = int(value)
+                elif key == "quality":
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not float(value).is_integer() or not 1 <= int(value) <= 100:
+                        errors.append("`converter.quality` harus bilangan bulat 1-100.")
+                    else:
+                        cleaned_conv[key] = int(value)
+            out["converter"] = cleaned_conv
 
     if "dashboard" in raw:
         dash = raw["dashboard"]

@@ -20,6 +20,7 @@ Bot Discord untuk membantu permainan **Sambung Kata** dengan pencarian super cep
 - **Pengaturan Per User**: Setiap user punya pengaturan sendiri lewat `/pengaturan`, `!pengaturan`, atau tombol **Mulai pencarian**.
 - **Channel Pribadi**: User bisa membuat dan menghapus channel privat sendiri (`/buat-channel`, `/hapus-channel`, `!buatchannel`, `!hapuschannel`, atau tombol **Buat channel sendiri**).
 - **Tambah Kata**: User bisa menambahkan 1 kata baru (khusus huruf `a–z`, tanpa spasi/angka/simbol, otomatis cek duplikat) lewat `/tambah-kata` atau `!tambah`.
+- **Konverter Foto**: Attach/reply gambar lalu `!convert <format>`. Masuk: JPG, JPEG, PNG, WEBP, GIF, AVIF, HEIC, HEIF, BMP, TIFF, SVG, ICO, APNG, JFIF. Keluar: JPG, PNG, WEBP, GIF, AVIF, BMP, TIFF, ICO. Tanpa slash command, hanya prefix teks.
 - **Dashboard Web untuk Owner**: Panel admin di browser yang ikut berjalan bersama bot — kelola kamus, setting, dan channel pribadi secara live tanpa restart (lihat [Dashboard Web](#dashboard-web-panel-owner)).
 - **System Tray Launcher**: Jalankan lewat `sh.bat` untuk memilih mode **Terminal** atau **System Tray** (`tray.py`), atau langsung membuka dashboard dari menu tray.
 
@@ -31,6 +32,7 @@ Bot Discord untuk membantu permainan **Sambung Kata** dengan pencarian super cep
 | `/hapus-channel` / `!hapuschannel` | Hapus channel pribadi milik sendiri |
 | `/tambah-kata` / `!tambah <kata>` | Tambah 1 kata baru ke kamus (`a–z`) |
 | `!cek <kata>` | Cek apakah kata ada di kamus lokal & API |
+| `!convert <format>` + gambar | Konversi foto ke `jpg/png/webp/gif/avif/bmp/tiff/ico` (alias `!konvert`, `!convertfoto`, `!ubahformat`, `!toimg`) |
 | `!reload` | Muat ulang `data/kamus.json` (izin *Manage Messages*) |
 | `!sync` | Sinkronkan slash command ke server (izin *Manage Server*) |
 
@@ -94,7 +96,7 @@ Pertama kali dibuka, dashboard mengikuti pengaturan gelap-terang OS. Tombol **�
 | **Ringkasan** | Status bot (latency, uptime, prefix), statistik kamus, aksi cepat, daftar server, dan aktivitas terkini |
 | **Kamus** | Jelajah/cari seluruh kamus (`150.000+` kata) dengan mode awalan/akhiran/mengandung — kosongkan query untuk melihat semua kata. Urutan `A–Z`/Terpendek/Terpanjang/Tersulit, paginasi, hapus banyak kata lewat checkbox, dan cek 1 kata (lokal vs API) |
 | **Tambah Kata** | Tambah 1 kata, tempel massal dengan **Periksa dulu** (pratinjau baru/duplikat/tidak valid) lalu **Simpan ke kamus**, plus kotak hapus kata massal |
-| **Penalaan** | Semua setting bot: pencarian, prefix command, API validasi, `26` bobot kesulitan per huruf (`0–999`), warna & teks embed Discord, host/port dashboard, dan tombol kembali ke bawaan |
+| **Penalaan** | Semua setting bot: pencarian, prefix command, API validasi, konverter foto (aktif/nonaktif, batas MB, kualitas), `26` bobot kesulitan per huruf (`0–999`), warna & teks embed Discord, host/port dashboard, dan tombol kembali ke bawaan |
 | **Channel Pribadi** | Daftar dan hapus channel pribadi milik user (`data/user_channels.json`) |
 | **Log & Aktivitas** | Ekor `bot.log` (dengan auto-refresh) dan feed aktivitas dashboard |
 
@@ -123,6 +125,7 @@ A fast Discord bot for the **Sambung Kata** (Indonesian word-chain) game, powere
 - **Per-User Settings**: Each user has independent settings via `/pengaturan`, `!pengaturan`, or the **Mulai pencarian** button.
 - **Private Channels**: Users can create and delete their own private bot channel (`/buat-channel`, `/hapus-channel`, `!buatchannel`, `!hapuschannel`, or button).
 - **Add Words**: Users can add 1 new word (`a–z` only, no spaces/numbers/symbols, duplicate-checked) via `/tambah-kata` or `!tambah`.
+- **Photo Converter**: Attach/reply an image then `!convert <format>`. Input: JPG, JPEG, PNG, WEBP, GIF, AVIF, HEIC, HEIF, BMP, TIFF, SVG, ICO, APNG, JFIF. Output: JPG, PNG, WEBP, GIF, AVIF, BMP, TIFF, ICO. Text-prefix only — no slash command.
 - **Owner Web Dashboard**: A browser admin panel embedded in the bot process — manage the dictionary, settings, and private channels live without restarting (see [Web Dashboard](#web-dashboard-owner-panel)).
 - **Windows System Tray Launcher**: Run `sh.bat` to choose between **Terminal** mode or **System Tray** mode (`tray.py`), or open the dashboard straight from the tray menu.
 
@@ -134,6 +137,7 @@ A fast Discord bot for the **Sambung Kata** (Indonesian word-chain) game, powere
 | `/hapus-channel` / `!hapuschannel` | Delete your private channel |
 | `/tambah-kata` / `!tambah <word>` | Add 1 new word (`a–z`) to the dictionary |
 | `!cek <word>` | Check if a word exists in local dictionary & API |
+| `!convert <format>` + image | Convert a photo to `jpg/png/webp/gif/avif/bmp/tiff/ico` (aliases `!konvert`, `!convertfoto`, `!ubahformat`, `!toimg`) |
 | `!reload` | Reload `data/kamus.json` (requires *Manage Messages*) |
 | `!sync` | Sync slash commands to the current server (requires *Manage Server*) |
 
@@ -197,7 +201,7 @@ On first load the dashboard follows the OS light/dark setting. The **☾ Gelap**
 | **Ringkasan** (Overview) | Bot status (latency, uptime, prefix), dictionary stats, quick actions, guild list, and recent activity |
 | **Kamus** (Dictionary) | Browse/search the whole dictionary (`150,000+` words) by prefix/suffix/contains — leave the query empty to browse everything. `A–Z`/shortest/longest/hardest sorting, pagination, checkbox multi-delete, and a single-word check (local vs API) |
 | **Tambah Kata** (Add Words) | Single-word add, bulk paste with a **Periksa dulu** preview (new/duplicate/invalid) before **Simpan ke kamus**, plus a bulk delete box |
-| **Penalaan** (Tuning) | Every bot setting: search, command prefix, validation API, the `26` per-letter difficulty weights (`0–999`), Discord embed colors & texts, dashboard host/port, and a reset-to-default button |
+| **Penalaan** (Tuning) | Every bot setting: search, command prefix, validation API, photo converter (on/off, size limit, quality), the `26` per-letter difficulty weights (`0–999`), Discord embed colors & texts, dashboard host/port, and a reset-to-default button |
 | **Channel Pribadi** (Private Channels) | List and delete per-user private channels (`data/user_channels.json`) |
 | **Log & Aktivitas** (Logs) | Tail of `bot.log` (with auto-refresh) and the dashboard activity feed |
 

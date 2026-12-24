@@ -256,6 +256,27 @@
         </article>
 
         <article class="card">
+          <h2>Konverter Foto <small>(command <code>convert</code> + alias)</small></h2>
+          <div class="fields">
+            <label class="check">
+              <input type="checkbox" name="conv_enabled">
+              <span>Aktifkan konverter foto</span>
+            </label>
+            <label>Maksimal ukuran gambar (MB)
+              <input type="number" name="conv_max_mb" min="1" max="25" step="1">
+            </label>
+            <label>Kualitas output <small>untuk JPG / WEBP / AVIF (1–100)</small>
+              <input type="number" name="conv_quality" min="1" max="100" step="1">
+            </label>
+          </div>
+          <p class="hint">
+            Format masuk: JPG, JPEG, PNG, WEBP, GIF, AVIF, HEIC, HEIF, BMP, TIFF, SVG, ICO, APNG, JFIF.
+            Format keluar: JPG, PNG, WEBP, GIF, AVIF, BMP, TIFF, ICO.
+            GIF/APNG yang animasinya dipertahankan saat keluar jadi GIF / WEBP / PNG.
+          </p>
+        </article>
+
+        <article class="card">
           <h2>Bobot urutan “Tersulit”</h2>
           <p class="hint">
             Kata yang berakhiran huruf ini diprioritaskan. Nilai dikirim langsung ke Rust core,

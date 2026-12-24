@@ -1,5 +1,6 @@
 import asyncio
 import ctypes
+import io
 import json
 import math
 import os
@@ -1066,6 +1067,279 @@ async def delete_channel_command(ctx: commands.Context):
 async def add_word_command(ctx: commands.Context, *, kata: str = ""):
     _, msg = await add_word_to_dictionary(kata)
     await ctx.reply(msg, mention_author=False)
+
+
+class ConverterUnavailable(RuntimeError):
+    """Dilempar saat format butuh library tambahan yang belum terpasang."""
+
+
+CONVERT_INPUT_FORMATS = {
+    "jpg": "JPEG",
+    "jpeg": "JPEG",
+    "jfif": "JPEG",
+    "png": "PNG",
+    "apng": "PNG",
+    "webp": "WEBP",
+    "gif": "GIF",
+    "avif": "AVIF",
+    "heic": "HEIF",
+    "heif": "HEIF",
+    "bmp": "BMP",
+    "tif": "TIFF",
+    "tiff": "TIFF",
+    "svg": "SVG",
+    "ico": "ICO",
+}
+CONVERT_OUTPUT_FORMATS = {
+    "jpg": "JPEG",
+    "png": "PNG",
+    "webp": "WEBP",
+    "gif": "GIF",
+    "avif": "AVIF",
+    "bmp": "BMP",
+    "tiff": "TIFF",
+    "ico": "ICO",
+}
+# Nama PIL -> ekstensi file, dipakai saat menebak format dari isi file.
+_PIL_TO_EXT = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif", "AVIF": "avif",
+               "BMP": "bmp", "TIFF": "tiff", "ICO": "ico", "HEIF": "heic", "HEIC": "heic"}
+_heif_state = {"ready": False, "tried": False}
+
+
+def _ensure_heif() -> bool:
+    if _heif_state["tried"]:
+        return _heif_state["ready"]
+    _heif_state["tried"] = True
+    try:
+        import pillow_heif
+
+        pillow_heif.register_heif_opener()
+        _heif_state["ready"] = True
+    except Exception:
+        _heif_state["ready"] = False
+    return _heif_state["ready"]
+
+
+def _flatten_rgb(im, background: int = 255):
+    from PIL import Image
+
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        base = Image.new("RGBA", rgba.size, (background, background, background, 255))
+        base.alpha_composite(rgba)
+        return base.convert("RGB")
+    return im.convert("RGB")
+
+
+def _open_source_image(data: bytes, in_fmt: str):
+    from PIL import Image
+
+    if in_fmt == "SVG":
+        try:
+            from reportlab.graphics import renderPM
+            from svglib.svglib import svg2rlg
+        except ImportError as exc:
+            raise ConverterUnavailable(
+                "Format SVG butuh library tambahan: `pip install svglib rlPyCairo`."
+            ) from exc
+        try:
+            drawing = svg2rlg(io.BytesIO(data))
+            if drawing is None:
+                raise ValueError("SVG tidak bisa dibaca.")
+            raster = io.BytesIO()
+            renderPM.drawToFile(drawing, raster, fmt="PNG")
+            raster.seek(0)
+        except ConverterUnavailable:
+            raise
+        except Exception as exc:
+            raise ValueError(f"SVG gagal dirender: {exc}") from exc
+        return Image.open(raster)
+
+    if in_fmt == "HEIF" and not _ensure_heif():
+        raise ConverterUnavailable(
+            "Format HEIC/HEIF butuh library tambahan: `pip install pillow-heif`."
+        )
+
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    return im
+
+
+def _collect_frames(im):
+    frames = []
+    try:
+        for i in range(im.n_frames):
+            im.seek(i)
+            frames.append((im.copy(), im.info.get("duration", 100)))
+    finally:
+        im.seek(0)
+    return frames
+
+
+def _probe_format(data: bytes) -> Optional[str]:
+    """Tebak ekstensi format dari isi file, bukan dari nama file."""
+    from PIL import Image
+
+    try:
+        im = Image.open(io.BytesIO(data))
+        name = (im.format or "").upper()
+    except Exception:
+        return None
+    return _PIL_TO_EXT.get(name)
+
+
+def convert_image_bytes(data: bytes, in_fmt: str, out_ext: str, quality: int) -> bytes:
+    """Konversi 1 gambar (blokir — jalankan di executor)."""
+    from PIL import Image
+
+    fmt = CONVERT_OUTPUT_FORMATS[out_ext]
+    im = _open_source_image(data, in_fmt)
+    animated = getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
+    buf = io.BytesIO()
+
+    if animated and fmt in ("GIF", "WEBP", "PNG"):
+        frames = _collect_frames(im)
+        if fmt == "GIF":
+            pages = [_flatten_rgb(f).convert("P", palette=Image.ADAPTIVE) for f, _ in frames]
+            pages[0].save(
+                buf, "GIF", save_all=True, append_images=pages[1:],
+                duration=[d for _, d in frames], loop=0,
+            )
+        else:
+            pages = [f.convert("RGBA") for f, _ in frames]
+            kwargs = {"save_all": True, "append_images": pages[1:], "duration": [d for _, d in frames]}
+            if fmt == "WEBP":
+                kwargs.update(quality=quality, lossless=False)
+            pages[0].save(buf, fmt, **kwargs)
+        return buf.getvalue()
+
+    if fmt == "JPEG":
+        _flatten_rgb(im).save(buf, "JPEG", quality=quality, optimize=True)
+    elif fmt == "PNG":
+        im.convert("RGBA").save(buf, "PNG")
+    elif fmt == "GIF":
+        _flatten_rgb(im).convert("P", palette=Image.ADAPTIVE).save(buf, "GIF")
+    elif fmt == "WEBP":
+        im.convert("RGBA").save(buf, "WEBP", quality=quality)
+    elif fmt == "AVIF":
+        im.convert("RGBA").save(buf, "AVIF", quality=quality)
+    elif fmt == "BMP":
+        _flatten_rgb(im).save(buf, "BMP")
+    elif fmt == "TIFF":
+        mode = "RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB"
+        im.convert(mode).save(buf, "TIFF")
+    elif fmt == "ICO":
+        icon = im.convert("RGBA")
+        icon.thumbnail((256, 256))
+        icon.save(buf, "ICO", sizes=[(icon.width, icon.height)])
+    return buf.getvalue()
+
+
+def human_size(n: int) -> str:
+    if n >= 1048576:
+        return f"{n / 1048576:.2f} MB"
+    return f"{max(1, n // 1024)} KB"
+
+
+def _pick_image_attachment(message: discord.Message):
+    for att in message.attachments:
+        ext = Path(att.filename or "").suffix.lower().lstrip(".")
+        if ext in CONVERT_INPUT_FORMATS or (att.content_type or "").startswith("image/"):
+            return att
+    return None
+
+
+def _convert_usage(out_hint: str = "") -> str:
+    lines = [
+        "**Cara pakai:** kirim/reply gambar, lalu tulis "
+        f"`{cfg()['command_prefix']}convert <format>` — contoh: `{cfg()['command_prefix']}convert webp`.",
+        f"Format masuk: {', '.join(sorted(CONVERT_INPUT_FORMATS))}",
+        f"Format keluar: {', '.join(sorted(CONVERT_OUTPUT_FORMATS))}",
+    ]
+    if out_hint:
+        lines.insert(1, f"Format `{out_hint}` tidak dikenal.")
+    return "\n".join(lines)
+
+
+@bot.command(name="convert", aliases=["konvert", "convertfoto", "ubahformat", "toimg"])
+async def convert_command(ctx: commands.Context, target: str = ""):
+    settings = cfg()["converter"]
+    if not settings["enabled"]:
+        await ctx.reply("Fitur konverter foto sedang dimatikan dari dashboard.", mention_author=False)
+        return
+
+    out_ext = target.strip().lower().lstrip(".")
+    if out_ext == "jpeg":
+        out_ext = "jpg"
+    if out_ext not in CONVERT_OUTPUT_FORMATS:
+        await ctx.reply(_convert_usage(out_ext), mention_author=False)
+        return
+
+    attachment = _pick_image_attachment(ctx.message)
+    if attachment is None and ctx.message.reference is not None and ctx.message.reference.message_id:
+        try:
+            referred = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+            attachment = _pick_image_attachment(referred)
+        except discord.HTTPException:
+            pass
+
+    if attachment is None:
+        await ctx.reply(_convert_usage() + "\n\nBot tidak menemukan gambar di pesan ini/ yang di-reply.", mention_author=False)
+        return
+
+    max_bytes = settings["max_mb"] * 1024 * 1024
+    if attachment.size > max_bytes:
+        await ctx.reply(
+            f"Gambar terlalu besar: **{human_size(attachment.size)}** (maks {settings['max_mb']} MB).",
+            mention_author=False,
+        )
+        return
+
+    try:
+        data = await attachment.read()
+    except discord.HTTPException as exc:
+        await ctx.reply(f"Gagal mengunduh gambar: `{exc}`", mention_author=False)
+        return
+    if len(data) > max_bytes:
+        await ctx.reply(f"Gambar terlalu besar (maks {settings['max_mb']} MB).", mention_author=False)
+        return
+
+    ext = Path(attachment.filename or "").suffix.lower().lstrip(".")
+    in_fmt = CONVERT_INPUT_FORMATS.get(ext)
+    if in_fmt is None and ext not in ("heic", "heif"):
+        # Ekstensi tidak dikenal — tebak dari isi file (SVG perlu ekstensi, tidak bisa ditebak PIL).
+        _ensure_heif()
+        try:
+            probe = _probe_format(data)
+        except Exception:
+            probe = None
+        in_fmt = CONVERT_INPUT_FORMATS.get(probe) if probe else None
+    if in_fmt is None:
+        await ctx.reply(_convert_usage(), mention_author=False)
+        return
+
+    try:
+        out_bytes = await asyncio.get_running_loop().run_in_executor(
+            None, convert_image_bytes, data, in_fmt, out_ext, settings["quality"]
+        )
+    except ConverterUnavailable as exc:
+        await ctx.reply(str(exc), mention_author=False)
+        return
+    except Exception as exc:
+        await ctx.reply(f"Konversi gagal: `{type(exc).__name__}: {exc}`"[:500], mention_author=False)
+        return
+
+    base = re.sub(r"[^\w\-]", "_", Path(attachment.filename or "gambar").stem).strip("_") or "gambar"
+    filename = f"{base[:60]}.{out_ext}"
+    dashboard.log_event(
+        "convert",
+        f"{ctx.author} · {in_fmt}→{out_ext.upper()} · {human_size(attachment.size)} → {human_size(len(out_bytes))}",
+    )
+    await ctx.reply(
+        f"Selesai: **{in_fmt} → {out_ext.upper()}** · {human_size(attachment.size)} → {human_size(len(out_bytes))}",
+        file=discord.File(io.BytesIO(out_bytes), filename=filename),
+        mention_author=False,
+    )
 
 
 @bot.command(name="reload")
