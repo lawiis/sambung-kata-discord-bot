@@ -55,6 +55,24 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "max_mb": 10,
         "quality": 90,
     },
+    "bw_studio": {
+        "enabled": True,
+        "auto_detect": True,
+        "max_mb": 8,
+        "max_megapixels": 20,
+        "default_params": {
+            "brightness": 105,
+            "contrast": 125,
+            "grain": 35,
+            "sharpness": 120,
+        },
+        "random_ranges": {
+            "brightness": [85, 125],
+            "contrast": [90, 220],
+            "grain": [10, 90],
+            "sharpness": [60, 200],
+        },
+    },
     "dashboard": {
         "host": "127.0.0.1",
         "port": 8787,
@@ -67,6 +85,14 @@ TEXT_LIMITS = {
     "result_title": 160,
     "empty_hint": 400,
     "footer_credit": 120,
+}
+
+# Batas tiap parameter efek B&W Studio (dipakai default_params & random_ranges).
+BW_PARAM_LIMITS = {
+    "brightness": (0, 200),
+    "contrast": (0, 300),
+    "grain": (0, 100),
+    "sharpness": (0, 300),
 }
 
 _lock = threading.Lock()
@@ -231,6 +257,79 @@ def validate(raw: Any) -> tuple[dict[str, Any], list[str]]:
                     else:
                         cleaned_conv[key] = int(value)
             out["converter"] = cleaned_conv
+
+    if "bw_studio" in raw:
+        bw = raw["bw_studio"]
+        if not isinstance(bw, dict):
+            errors.append("`bw_studio` harus berupa object.")
+        else:
+            cleaned_bw = _clone(out["bw_studio"])
+
+            def bw_bool(key: str) -> None:
+                if key in bw:
+                    if not isinstance(bw[key], bool):
+                        errors.append(f"`bw_studio.{key}` harus true/false.")
+                    else:
+                        cleaned_bw[key] = bw[key]
+
+            def bw_int(key: str, lo: int, hi: int) -> None:
+                if key not in bw:
+                    return
+                v = bw[key]
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not float(v).is_integer():
+                    errors.append(f"`bw_studio.{key}` harus bilangan bulat.")
+                elif not lo <= int(v) <= hi:
+                    errors.append(f"`bw_studio.{key}` harus di antara {lo} dan {hi}.")
+                else:
+                    cleaned_bw[key] = int(v)
+
+            bw_bool("enabled")
+            bw_bool("auto_detect")
+            bw_int("max_mb", 1, 25)
+            bw_int("max_megapixels", 1, 40)
+
+            def bw_params(src: Any, field: str) -> None:
+                if field not in src:
+                    return
+                block = src[field]
+                if not isinstance(block, dict):
+                    errors.append(f"`bw_studio.{field}` harus berupa object.")
+                    return
+                cleaned = _clone(out["bw_studio"][field])
+                for key, value in block.items():
+                    if key not in BW_PARAM_LIMITS:
+                        errors.append(f"Field `{field}.{key}` tidak dikenal.")
+                        continue
+                    lo, hi = BW_PARAM_LIMITS[key]
+                    if field == "default_params":
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not float(value).is_integer():
+                            errors.append(f"`bw_studio.{field}.{key}` harus bilangan bulat.")
+                            continue
+                        if not lo <= int(value) <= hi:
+                            errors.append(f"`bw_studio.{field}.{key}` harus di antara {lo} dan {hi}.")
+                            continue
+                        cleaned[key] = int(value)
+                    else:  # random_ranges -> [min, max]
+                        if (
+                            not isinstance(value, list)
+                            or len(value) != 2
+                            or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not float(x).is_integer() for x in value)
+                        ):
+                            errors.append(f"`bw_studio.{field}.{key}` harus [min, max] bilangan bulat.")
+                            continue
+                        a, b = int(value[0]), int(value[1])
+                        if not (lo <= a <= hi and lo <= b <= hi):
+                            errors.append(f"`bw_studio.{field}.{key}` harus dalam rentang {lo}-{hi}.")
+                            continue
+                        if a > b:
+                            errors.append(f"`bw_studio.{field}.{key}` min tidak boleh lebih besar dari max.")
+                            continue
+                        cleaned[key] = [a, b]
+                cleaned_bw[field] = cleaned
+
+            bw_params(bw, "default_params")
+            bw_params(bw, "random_ranges")
+            out["bw_studio"] = cleaned_bw
 
     if "dashboard" in raw:
         dash = raw["dashboard"]

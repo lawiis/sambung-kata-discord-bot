@@ -311,10 +311,93 @@ def test_output_size_cap():
     print("PASS output cap: PNG 12MP ber-noise dipangkas <= 8MB:", round(len(out) / 1048576, 2), "MB")
 
 
+def test_config_overrides():
+    """Setting dari dashboard (config.bw_studio) harus menyetir batas, default, dan rentang acak."""
+    original = st._settings
+    st._settings = lambda: {
+        "enabled": False,
+        "auto_detect": False,
+        "max_mb": 3,
+        "max_megapixels": 5,
+        "default_params": {"brightness": 90, "contrast": 200, "grain": 60, "sharpness": 80},
+        "random_ranges": {
+            "brightness": [100, 100],
+            "contrast": [150, 150],
+            "grain": [5, 5],
+            "sharpness": [70, 70],
+        },
+    }
+    try:
+        assert st.is_enabled() is False
+        assert st.auto_detect_enabled() is False
+        assert st.cfg_max_file_bytes() == 3 * 1024 * 1024
+        assert st.cfg_max_pixels() == 5_000_000
+        assert st.cfg_default_params() == {"brightness": 90, "contrast": 200, "grain": 60, "sharpness": 80}
+        rp = st.random_params()
+        assert rp == {"brightness": 100, "contrast": 150, "grain": 5, "sharpness": 70}, rp
+
+        # Batas resolusi custom (5MP): foto 6MP harus ditolak.
+        im6mp = Image.new("L", (3000, 2000), 128)
+        try:
+            st.render_bw(png_bytes(im6mp), st.DEFAULT_CUSTOM)
+            raise AssertionError("max_megapixels custom tidak diterapkan")
+        except st.BwError:
+            pass
+
+        # Rentang acak invalid (min > max) -> fallback ke rentang default yang aman.
+        st._settings = lambda: {"random_ranges": {"grain": [50, 10]}}
+        lo, hi = st.DEFAULT_RANDOM_RANGES["grain"]
+        assert lo <= st.random_params()["grain"] <= hi, "rentang invalid tidak fallback ke default"
+
+        # Nilai default_params di luar batas -> dijepit (clamp), tidak crash.
+        st._settings = lambda: {"default_params": {"brightness": 9999, "grain": -5}}
+        clamped = st.cfg_default_params()
+        assert clamped["brightness"] == 200 and clamped["grain"] == 0, clamped
+    finally:
+        st._settings = original
+    print("PASS config: setting dashboard menyetir batas, default, rentang acak + clamp/fallback")
+
+
+def test_config_validation():
+    """Validator config.py menolak nilai B&W Studio yang tidak valid & menerima yang valid."""
+    import config
+
+    good = {
+        "enabled": True,
+        "auto_detect": False,
+        "max_mb": 12,
+        "max_megapixels": 30,
+        "default_params": {"brightness": 100, "contrast": 140, "grain": 20, "sharpness": 110},
+        "random_ranges": {
+            "brightness": [80, 120],
+            "contrast": [100, 200],
+            "grain": [10, 50],
+            "sharpness": [60, 150],
+        },
+    }
+    cleaned, errors = config.validate({"bw_studio": good})
+    assert not errors, errors
+    assert cleaned["bw_studio"]["max_mb"] == 12
+    assert cleaned["bw_studio"]["random_ranges"]["grain"] == [10, 50]
+
+    bad = {
+        "max_mb": 99,
+        "max_megapixels": "x",
+        "default_params": {"grain": 500, "unknown": 1},
+        "random_ranges": {"contrast": [200, 100], "brightness": [1, 2, 3]},
+    }
+    _, errors = config.validate({"bw_studio": bad})
+    assert len(errors) >= 5, f"validator terlalu longgar: {errors}"
+    print(f"PASS config validation: {len(errors)} nilai invalid ditolak")
+
+
 if __name__ == "__main__":
+    # Paksa setting default agar semua tes deterministik (tidak tergantung isi data/settings.json).
+    st._settings = lambda: {}
     fns = [
         test_render_combinations, test_custom_validation, test_corrupt, test_oversize,
         test_overres, test_exif_and_alpha, test_output_size_cap, test_view_wiring,
+        test_config_overrides, test_config_validation,
     ]
     failed = 0
     for fn in fns:

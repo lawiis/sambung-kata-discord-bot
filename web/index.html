@@ -277,6 +277,52 @@
         </article>
 
         <article class="card">
+          <h2>B&amp;W Studio <small>(command <code>/bw</code> + deteksi foto otomatis)</small></h2>
+          <div class="fields">
+            <label class="check">
+              <input type="checkbox" name="bw_enabled">
+              <span>Aktifkan B&amp;W Studio</span>
+            </label>
+            <label class="check">
+              <input type="checkbox" name="bw_auto_detect">
+              <span>Buka otomatis saat user mengunggah foto</span>
+            </label>
+            <label>Maksimal ukuran foto (MB)
+              <input type="number" name="bw_max_mb" min="1" max="25" step="1">
+            </label>
+            <label>Maksimal resolusi (megapiksel)
+              <input type="number" name="bw_max_mp" min="1" max="40" step="1">
+            </label>
+          </div>
+
+          <h3 class="subhead">Efek bawaan <small>preview awal saat foto pertama diproses</small></h3>
+          <div class="fields">
+            <label>Brightness <small>0–200</small>
+              <input type="number" name="bw_def_brightness" min="0" max="200" step="1">
+            </label>
+            <label>Contrast <small>0–300</small>
+              <input type="number" name="bw_def_contrast" min="0" max="300" step="1">
+            </label>
+            <label>Grain <small>0–100</small>
+              <input type="number" name="bw_def_grain" min="0" max="100" step="1">
+            </label>
+            <label>Sharpness <small>0–300</small>
+              <input type="number" name="bw_def_sharpness" min="0" max="300" step="1">
+            </label>
+          </div>
+
+          <h3 class="subhead">Rentang tombol 🎲 Acak <small>min–max tiap parameter</small></h3>
+          <div class="ranges" id="bw-random-ranges"></div>
+
+          <p class="hint">
+            Efek bawaan dipakai untuk preview pertama saat user membuka <code>/bw</code> atau mengunggah foto.
+            Tombol 🎲 Acak mengambil nilai acak dalam rentang min–max di atas.
+            Batas ukuran file tetap tunduk pada limit upload Discord (8 MB) untuk hasil akhir.
+            Perubahan langsung aktif tanpa restart bot.
+          </p>
+        </article>
+
+        <article class="card">
           <h2>Bobot urutan “Tersulit”</h2>
           <p class="hint">
             Kata yang berakhiran huruf ini diprioritaskan. Nilai dikirim langsung ke Rust core,

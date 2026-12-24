@@ -28,15 +28,86 @@ CUSTOM_LIMITS = {
 }
 
 DEFAULT_CUSTOM = {"brightness": 105, "contrast": 125, "grain": 35, "sharpness": 120}
+DEFAULT_RANDOM_RANGES = {
+    "brightness": (85, 125),
+    "contrast": (90, 220),
+    "grain": (10, 90),
+    "sharpness": (60, 200),
+}
+
+
+# ---------------------------------------------------------------- config bridge
+# Nilai batas & efek dibaca dari config (dashboard web) saat runtime, dengan
+# fallback ke konstanta di atas bila config belum punya seksi `bw_studio`.
+
+
+def _settings() -> dict[str, Any]:
+    try:
+        from config import get_settings
+
+        section = get_settings().get("bw_studio")
+        return section if isinstance(section, dict) else {}
+    except Exception:  # noqa: BLE001 - config opsional, jangan matikan fitur
+        return {}
+
+
+def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, number))
+
+
+def cfg_default_params() -> dict[str, int]:
+    dp = _settings().get("default_params") or {}
+    return {
+        "brightness": _clamp_int(dp.get("brightness"), DEFAULT_CUSTOM["brightness"], 0, 200),
+        "contrast": _clamp_int(dp.get("contrast"), DEFAULT_CUSTOM["contrast"], 0, 300),
+        "grain": _clamp_int(dp.get("grain"), DEFAULT_CUSTOM["grain"], 0, 100),
+        "sharpness": _clamp_int(dp.get("sharpness"), DEFAULT_CUSTOM["sharpness"], 0, 300),
+    }
+
+
+def cfg_max_file_bytes() -> int:
+    mb = _clamp_int(_settings().get("max_mb"), MAX_FILE_BYTES // (1024 * 1024), 1, 25)
+    return mb * 1024 * 1024
+
+
+def cfg_max_pixels() -> int:
+    mp = _clamp_int(_settings().get("max_megapixels"), MAX_PIXELS // 1_000_000, 1, 40)
+    return mp * 1_000_000
+
+
+def is_enabled() -> bool:
+    return _settings().get("enabled", True) is not False
+
+
+def auto_detect_enabled() -> bool:
+    return is_enabled() and _settings().get("auto_detect", True) is not False
 
 
 def random_params() -> dict[str, int]:
-    """Kombinasi efek acak yang tetap dalam rentang enak dipandang."""
+    """Kombinasi efek acak dalam rentang yang diatur owner (default: enak dipandang)."""
+    ranges = _settings().get("random_ranges") or {}
+
+    def pair(key: str) -> tuple[int, int]:
+        default = DEFAULT_RANDOM_RANGES[key]
+        value = ranges.get(key)
+        if isinstance(value, list) and len(value) == 2:
+            try:
+                lo, hi = int(value[0]), int(value[1])
+            except (TypeError, ValueError):
+                return default
+            if lo <= hi:
+                return lo, hi
+        return default
+
     return {
-        "brightness": random.randint(85, 125),
-        "contrast": random.randint(90, 220),
-        "grain": random.randint(10, 90),
-        "sharpness": random.randint(60, 200),
+        "brightness": random.randint(*pair("brightness")),
+        "contrast": random.randint(*pair("contrast")),
+        "grain": random.randint(*pair("grain")),
+        "sharpness": random.randint(*pair("sharpness")),
     }
 
 
@@ -77,10 +148,11 @@ def render_bw(data: bytes, params: dict[str, Any]) -> bytes:
 
     if (im.format or "").upper() not in SUPPORTED_FORMATS:
         raise BwError(f"Format `{im.format or 'tidak dikenal'}` tidak didukung.")
-    if im.width * im.height > MAX_PIXELS:
+    max_px = cfg_max_pixels()
+    if im.width * im.height > max_px:
         raise BwError(
             f"Resolusi terlalu besar: {im.width * im.height / 1_000_000:.1f} MP "
-            f"(maks {MAX_PIXELS // 1_000_000} MP)."
+            f"(maks {max_px // 1_000_000} MP)."
         )
 
     im = ImageOps.exif_transpose(im)
@@ -137,14 +209,16 @@ def pick_image_attachment(message: discord.Message) -> Optional[discord.Attachme
 
 
 async def read_attachment_bytes(att: discord.Attachment) -> bytes:
-    if att.size and att.size > MAX_FILE_BYTES:
-        raise BwError(f"File terlalu besar: {att.size / 1048576:.1f} MB (maks 8 MB).")
+    max_bytes = cfg_max_file_bytes()
+    max_mb = max_bytes / 1048576
+    if att.size and att.size > max_bytes:
+        raise BwError(f"File terlalu besar: {att.size / 1048576:.1f} MB (maks {max_mb:.0f} MB).")
     try:
         data = await att.read()
     except discord.HTTPException as exc:
         raise BwError(f"Gagal mengunduh attachment: `{exc}`") from exc
-    if len(data) > MAX_FILE_BYTES:
-        raise BwError(f"File terlalu besar: {len(data) / 1048576:.1f} MB (maks 8 MB).")
+    if len(data) > max_bytes:
+        raise BwError(f"File terlalu besar: {len(data) / 1048576:.1f} MB (maks {max_mb:.0f} MB).")
     if not data:
         raise BwError("File kosong.")
     return data
@@ -280,13 +354,21 @@ class BwCustomModal(discord.ui.Modal, title="Custom B&W Effect"):
 
 
 class BwStudioView(discord.ui.View):
-    def __init__(self, owner_id: int, source: bytes, source_name: str, *, ephemeral: bool = True):
+    def __init__(
+        self,
+        owner_id: int,
+        source: bytes,
+        source_name: str,
+        *,
+        ephemeral: bool = True,
+        initial: Optional[dict[str, int]] = None,
+    ):
         super().__init__(timeout=600)
         self.owner_id = owner_id
         self.source = source
         self.source_name = source_name
         self.ephemeral = ephemeral
-        self.custom = dict(DEFAULT_CUSTOM)
+        self.custom = dict(initial or cfg_default_params())
         self.output: Optional[bytes] = None
         self._lock = asyncio.Lock()
 
@@ -399,10 +481,16 @@ async def open_from_attachment(
     interaction: discord.Interaction, att: discord.Attachment, *, ephemeral: bool = True
 ) -> None:
     """Path /bw slash command: defer lalu kirim panel ephemeral."""
+    if not is_enabled():
+        await interaction.response.send_message(
+            "🎛️ B&W Studio sedang dinonaktifkan oleh owner.", ephemeral=True
+        )
+        return
     await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+    params = cfg_default_params()
     try:
         data = await read_attachment_bytes(att)
-        preview = await render_bw_async(data, dict(DEFAULT_CUSTOM))
+        preview = await render_bw_async(data, params)
     except BwError as exc:
         await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         return
@@ -411,7 +499,9 @@ async def open_from_attachment(
             f"⚠️ Gagal memproses gambar: `{type(exc).__name__}`", ephemeral=True
         )
         return
-    view = BwStudioView(interaction.user.id, data, att.filename or "foto", ephemeral=ephemeral)
+    view = BwStudioView(
+        interaction.user.id, data, att.filename or "foto", ephemeral=ephemeral, initial=params
+    )
     view.output = preview
     embed = _embed(view.custom, view.source_name, "Preview awal · tekan Custom untuk atur efek")
     await interaction.followup.send(
@@ -422,12 +512,15 @@ async def open_from_attachment(
 
 async def auto_open(message: discord.Message) -> bool:
     """Path deteksi otomatis: balas dengan panel B&W Studio bila ada attachment gambar."""
+    if not auto_detect_enabled():
+        return False
     att = pick_image_attachment(message)
     if att is None:
         return False
+    params = cfg_default_params()
     try:
         data = await read_attachment_bytes(att)
-        preview = await render_bw_async(data, dict(DEFAULT_CUSTOM))
+        preview = await render_bw_async(data, params)
     except BwError as exc:
         try:
             await message.reply(f"📷 B&W Studio: {exc}", mention_author=False)
@@ -436,7 +529,9 @@ async def auto_open(message: discord.Message) -> bool:
         return True
     except Exception:
         return False
-    view = BwStudioView(message.author.id, data, att.filename or "foto", ephemeral=False)
+    view = BwStudioView(
+        message.author.id, data, att.filename or "foto", ephemeral=False, initial=params
+    )
     view.output = preview
     embed = _embed(view.custom, view.source_name, "Preview awal · tekan Custom untuk atur efek")
     try:

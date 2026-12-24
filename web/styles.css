@@ -325,6 +325,18 @@ input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent);
 .weights .letter input { border: 0; padding: 3px 0; width: 100%; background: transparent; font-family: var(--mono); }
 .weights .letter:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-tint); }
 
+/* ---------- B&W Studio tuning ---------- */
+.subhead { margin: 20px 0 0; font-size: .95rem; color: var(--ink); font-weight: 600; }
+.subhead small { display: block; margin-top: 2px; font-size: .78rem; color: var(--muted); font-weight: 400; }
+.ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 12px; }
+.range-row { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 8px; font-size: .8rem; color: var(--ink-soft); }
+.range-row .range-name { font-weight: 500; }
+.range-row input {
+  width: 74px; border: 1px solid var(--line); border-radius: 6px; background: var(--field);
+  padding: 5px 8px; font-family: var(--mono); font-size: .82rem; color: var(--ink);
+}
+.range-row input:focus { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-tint); outline: 0; }
+
 /* ---------- word grid ---------- */
 .wordgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 5px; margin-top: 14px; }
 .wordcell {

@@ -577,6 +577,37 @@
   /* ---------------- penalaan ---------------- */
   const LETTERS = 'abcdefghijklmnopqrstuvwxyz'.split('');
 
+  const BW_PARAMS = [
+    { key: 'brightness', label: 'Brightness', min: 0, max: 200 },
+    { key: 'contrast', label: 'Contrast', min: 0, max: 300 },
+    { key: 'grain', label: 'Grain', min: 0, max: 100 },
+    { key: 'sharpness', label: 'Sharpness', min: 0, max: 300 },
+  ];
+
+  function buildBwRanges(ranges) {
+    const box = $('#bw-random-ranges');
+    if (!box) return;
+    box.replaceChildren();
+    BW_PARAMS.forEach((p) => {
+      const cur = Array.isArray(ranges && ranges[p.key]) ? ranges[p.key] : null;
+      const row = document.createElement('label');
+      row.className = 'range-row';
+      const name = document.createElement('span');
+      name.className = 'range-name';
+      name.textContent = p.label;
+      const lo = document.createElement('input');
+      lo.type = 'number'; lo.min = String(p.min); lo.max = String(p.max); lo.step = '1';
+      lo.dataset.bwRange = p.key; lo.dataset.bwBound = 'min'; lo.placeholder = 'min';
+      lo.value = cur ? String(cur[0]) : '';
+      const hi = document.createElement('input');
+      hi.type = 'number'; hi.min = String(p.min); hi.max = String(p.max); hi.step = '1';
+      hi.dataset.bwRange = p.key; hi.dataset.bwBound = 'max'; hi.placeholder = 'max';
+      hi.value = cur ? String(cur[1]) : '';
+      row.append(name, lo, hi);
+      box.appendChild(row);
+    });
+  }
+
   function buildWeights(weights) {
     const box = $('#weights');
     box.replaceChildren();
@@ -622,6 +653,17 @@
     f.conv_enabled.checked = conv.enabled !== false;
     f.conv_max_mb.value = conv.max_mb ?? 10;
     f.conv_quality.value = conv.quality ?? 90;
+    const bw = s.bw_studio || {};
+    f.bw_enabled.checked = bw.enabled !== false;
+    f.bw_auto_detect.checked = bw.auto_detect !== false;
+    f.bw_max_mb.value = bw.max_mb ?? 8;
+    f.bw_max_mp.value = bw.max_megapixels ?? 20;
+    const dp = bw.default_params || {};
+    f.bw_def_brightness.value = dp.brightness ?? 105;
+    f.bw_def_contrast.value = dp.contrast ?? 125;
+    f.bw_def_grain.value = dp.grain ?? 35;
+    f.bw_def_sharpness.value = dp.sharpness ?? 120;
+    buildBwRanges(bw.random_ranges || {});
     buildWeights(s.difficulty_weights);
   }
 
@@ -635,6 +677,12 @@
     const weights = {};
     $$('#weights input[data-letter]').forEach((input) => {
       if (input.value.trim() !== '') weights[input.dataset.letter] = parseInt(input.value, 10) || 0;
+    });
+    const bwRanges = {};
+    BW_PARAMS.forEach((p) => {
+      const lo = $(`#bw-random-ranges input[data-bw-range="${p.key}"][data-bw-bound="min"]`);
+      const hi = $(`#bw-random-ranges input[data-bw-range="${p.key}"][data-bw-bound="max"]`);
+      bwRanges[p.key] = [parseInt(lo.value, 10), parseInt(hi.value, 10)];
     });
     return {
       page_size: parseInt(f.page_size.value, 10),
@@ -661,6 +709,19 @@
         enabled: f.conv_enabled.checked,
         max_mb: parseInt(f.conv_max_mb.value, 10),
         quality: parseInt(f.conv_quality.value, 10),
+      },
+      bw_studio: {
+        enabled: f.bw_enabled.checked,
+        auto_detect: f.bw_auto_detect.checked,
+        max_mb: parseInt(f.bw_max_mb.value, 10),
+        max_megapixels: parseInt(f.bw_max_mp.value, 10),
+        default_params: {
+          brightness: parseInt(f.bw_def_brightness.value, 10),
+          contrast: parseInt(f.bw_def_contrast.value, 10),
+          grain: parseInt(f.bw_def_grain.value, 10),
+          sharpness: parseInt(f.bw_def_sharpness.value, 10),
+        },
+        random_ranges: bwRanges,
       },
     };
   }
