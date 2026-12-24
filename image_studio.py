@@ -2,13 +2,14 @@
 
 Menangani image processing (Pillow), custom settings (modal Discord),
 panel interaktif (view), preview live sebagai pesan baru + konfirmasi,
-apply, dan download.
+apply, dan efek acak.
 """
 
 from __future__ import annotations
 
 import asyncio
 import io
+import random
 import traceback
 from typing import Any, Optional
 
@@ -27,6 +28,16 @@ CUSTOM_LIMITS = {
 }
 
 DEFAULT_CUSTOM = {"brightness": 105, "contrast": 125, "grain": 35, "sharpness": 120}
+
+
+def random_params() -> dict[str, int]:
+    """Kombinasi efek acak yang tetap dalam rentang enak dipandang."""
+    return {
+        "brightness": random.randint(85, 125),
+        "contrast": random.randint(90, 220),
+        "grain": random.randint(10, 90),
+        "sharpness": random.randint(60, 200),
+    }
 
 
 class BwError(Exception):
@@ -159,11 +170,7 @@ def _embed(settings: dict[str, int], source_name: str, updated: str) -> discord.
 
 
 def _confirm_text() -> str:
-    return (
-        "Ini hasil render terbaru. **Konfirmasi:** tekan ✅ **Apply** kalau puas "
-        "(hasil dikirim ke channel), ⬇️ **Download** untuk ambil filenya, "
-        "atau 🎛️ **Customize lagi** kalau mau ubah efek."
-    )
+    return "✨ Hasil render terbarumu sudah jadi. Gimana, puas dengan hasilnya?"
 
 
 async def _send_error(interaction: discord.Interaction, text: str) -> None:
@@ -177,7 +184,7 @@ async def _send_error(interaction: discord.Interaction, text: str) -> None:
 
 
 class BwResultView(discord.ui.View):
-    """Pesan konfirmasi untuk satu hasil render: Apply / Download / Customize lagi."""
+    """Pesan konfirmasi untuk satu hasil render: Apply / Acak / Customize lagi."""
 
     def __init__(self, studio: "BwStudioView"):
         super().__init__(timeout=600)
@@ -207,9 +214,9 @@ class BwResultView(discord.ui.View):
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.studio.send_final(interaction)
 
-    @discord.ui.button(label="Download", emoji="⬇️", style=discord.ButtonStyle.primary, custom_id="bwres:download")
-    async def download_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.studio.send_final(interaction, label="Hasil edit B&W Studio:")
+    @discord.ui.button(label="Acak", emoji="🎲", style=discord.ButtonStyle.primary, custom_id="bwres:random")
+    async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.studio.randomize(interaction)
 
     @discord.ui.button(label="Customize lagi", emoji="🎛️", style=discord.ButtonStyle.secondary, custom_id="bwres:custom")
     async def custom_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -256,14 +263,16 @@ class BwCustomModal(discord.ui.Modal, title="Custom B&W Effect"):
             return
         self.view_ref.custom = params
         # ACK cepat dengan placeholder, lalu render dan kirim hasil sebagai
-        # pesan baru (bukan edit pesan panel).
+        # pesan baru (bukan edit pesan panel). Pesan status dihapus begitu
+        # hasil render terkirim.
+        status_msg = None
         try:
-            await interaction.response.edit_message(
+            status_msg = await interaction.response.edit_message(
                 content="⏳ Merender efek baru...", embed=None, attachments=[], view=self.view_ref
             )
         except discord.HTTPException:
             pass
-        await self.view_ref.render_and_deliver(interaction)
+        await self.view_ref.render_and_deliver(interaction, replace=status_msg)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         traceback.print_exc()
@@ -302,7 +311,9 @@ class BwStudioView(discord.ui.View):
         except discord.HTTPException:
             pass
 
-    async def render_and_deliver(self, interaction: discord.Interaction) -> None:
+    async def render_and_deliver(
+        self, interaction: discord.Interaction, *, replace: Optional[discord.InteractionMessage] = None
+    ) -> None:
         """Render settings terkini lalu kirim hasilnya sebagai pesan baru + konfirmasi."""
         async with self._lock:
             loop = asyncio.get_running_loop()
@@ -331,6 +342,24 @@ class BwStudioView(discord.ui.View):
             )
         except discord.HTTPException:
             traceback.print_exc()
+            return
+        # Hasil sudah terkirim — bersihkan pesan status "Merender..." bila ada.
+        if replace is not None:
+            try:
+                await replace.delete()
+            except discord.HTTPException:
+                pass
+
+    async def randomize(self, interaction: discord.Interaction) -> None:
+        """Generate efek acak lalu render sebagai pesan baru + konfirmasi."""
+        self.custom = random_params()
+        try:
+            status_msg = await interaction.response.edit_message(
+                content="⏳ Merender efek acak...", embed=None, attachments=[], view=self
+            )
+        except discord.HTTPException:
+            status_msg = None
+        await self.render_and_deliver(interaction, replace=status_msg)
 
     async def send_final(self, interaction: discord.Interaction, *, label: Optional[str] = None) -> None:
         """Kirim hasil akhir (bw-edited.png) ke channel sebagai pesan publik."""
@@ -358,9 +387,9 @@ class BwStudioView(discord.ui.View):
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.send_final(interaction)
 
-    @discord.ui.button(label="Download", emoji="⬇️", style=discord.ButtonStyle.primary, custom_id="bw:download")
-    async def download_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.send_final(interaction, label="Hasil edit B&W Studio:")
+    @discord.ui.button(label="Acak", emoji="🎲", style=discord.ButtonStyle.primary, custom_id="bw:random")
+    async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.randomize(interaction)
 
 
 # ---------------------------------------------------------------- entry points

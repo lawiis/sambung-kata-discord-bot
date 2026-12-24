@@ -162,7 +162,7 @@ def test_view_wiring():
     assert isinstance(view, st.BwStudioView) and view.owner_id == 42
     assert view.output[:8] == b"\x89PNG\r\n\x1a\n"
     labels = sorted(getattr(c, "label", "?") for c in view.children)
-    assert labels == ["Apply", "Custom", "Download"], labels
+    assert labels == ["Acak", "Apply", "Custom"], labels
     assert not any(isinstance(c, discord.ui.Select) for c in view.children), "dropdown preset harus hilang"
 
     msg2 = Msg()
@@ -175,9 +175,17 @@ def test_view_wiring():
     resp_edit_params = set(inspect.signature(discord.InteractionResponse.edit_message).parameters)
     followup_params = set(inspect.signature(discord.Webhook.send).parameters)
 
+    class FakeStatusMsg:
+        def __init__(self):
+            self.deleted = False
+
+        async def delete(self):
+            self.deleted = True
+
     class FakeResp:
         def __init__(self):
             self.deferred = None
+            self.status = FakeStatusMsg()
 
         def is_done(self):
             return False
@@ -187,6 +195,7 @@ def test_view_wiring():
 
         async def edit_message(self, **kwargs):
             self.edited_msg = kwargs
+            return self.status
 
         async def send_message(self, *a, **kwargs):
             self.sent_msg = kwargs
@@ -233,13 +242,15 @@ def test_view_wiring():
     assert not set(mit.response.edited_msg) - resp_edit_params
     assert not mit.message.edits, "panel tidak boleh di-edit; hasil harus jadi pesan baru"
     assert len(mit.followup.sent) == 1, "hasil render tidak dikirim sebagai pesan baru"
+    assert mit.response.status.deleted, "pesan status 'Merender...' tidak dihapus setelah hasil terkirim"
     sent = mit.followup.sent[0]
     assert not set(sent) - followup_params, set(sent) - followup_params
     assert sent["file"].filename == "bw-preview.png"
     assert isinstance(sent["view"], st.BwResultView), "pesan baru harus punya view konfirmasi"
-    assert "konfirmasi" in sent["content"].lower()
+    assert "hasil" in sent["content"].lower()
+    assert "apply" not in sent["content"].lower(), "teks konfirmasi tidak perlu menjelaskan tombol"
     res_labels = sorted(getattr(c, "label", "?") for c in sent["view"].children)
-    assert res_labels == ["Apply", "Customize lagi", "Download"], res_labels
+    assert res_labels == ["Acak", "Apply", "Customize lagi"], res_labels
     assert sent["ephemeral"] is False, "panel auto-detect harus publik"
 
     # Submit modal dengan nilai invalid → pesan error, settings tidak berubah.
@@ -267,19 +278,28 @@ def test_view_wiring():
     assert isinstance(getattr(rit2.response, "sent_modal", None), st.BwCustomModal), \
         "Customize lagi harus membuka modal"
 
-    # Apply & Download pada panel utama: publik, tanpa edit pesan.
+    # Apply & Acak pada panel utama.
     btn_apply = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:apply")
-    btn_dl = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:download")
+    btn_rand = next(c for c in view.children if getattr(c, "custom_id", None) == "bw:random")
     it2 = FakeInt(discord.InteractionType.component)
     asyncio.run(btn_apply.callback(it2))
     assert it2.response.deferred == {}
     assert not it2.message.edits, "Apply tidak boleh mengedit pesan panel"
     assert it2.followup.sent and it2.followup.sent[0]["ephemeral"] is False
     assert it2.followup.sent[0]["file"].filename == "bw-edited.png"
+
+    # Acak: ganti settings random → render → pesan baru, status lama dihapus.
+    before_rand = dict(view.custom)
     it3 = FakeInt(discord.InteractionType.component)
-    asyncio.run(btn_dl.callback(it3))
-    assert it3.followup.sent and it3.followup.sent[0]["ephemeral"] is False
-    print("PASS UI: modal -> pesan baru + konfirmasi (Apply/Download/Customize lagi), apply/download publik")
+    asyncio.run(btn_rand.callback(it3))
+    assert not set(it3.response.edited_msg) - resp_edit_params
+    assert view.custom != before_rand, "Acak tidak mengubah settings"
+    assert all(k in view.custom for k in ("brightness", "contrast", "grain", "sharpness"))
+    assert it3.followup.sent, "Acak tidak mengirim pesan baru"
+    assert it3.followup.sent[-1]["file"].filename == "bw-preview.png"
+    assert isinstance(it3.followup.sent[-1]["view"], st.BwResultView)
+    assert it3.response.status.deleted, "status Acak tidak dihapus setelah hasil terkirim"
+    print("PASS UI: modal -> pesan baru + konfirmasi (Apply/Acak/Customize lagi), status dihapus, apply publik")
 
 
 def test_output_size_cap():
