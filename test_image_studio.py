@@ -206,9 +206,13 @@ def test_view_wiring():
     class FakeMsg2:
         def __init__(self):
             self.edits = []
+            self.deleted = False
 
         async def edit(self, **kwargs):
             self.edits.append(kwargs)
+
+        async def delete(self):
+            self.deleted = True
 
     class FakeFollowup:
         def __init__(self):
@@ -242,7 +246,7 @@ def test_view_wiring():
     assert not set(mit.response.edited_msg) - resp_edit_params
     assert not mit.message.edits, "panel tidak boleh di-edit; hasil harus jadi pesan baru"
     assert len(mit.followup.sent) == 1, "hasil render tidak dikirim sebagai pesan baru"
-    assert mit.response.status.deleted, "pesan status 'Merender...' tidak dihapus setelah hasil terkirim"
+    assert mit.message.deleted, "pesan status 'Merender...' tidak dihapus setelah hasil terkirim"
     sent = mit.followup.sent[0]
     assert not set(sent) - followup_params, set(sent) - followup_params
     assert sent["file"].filename == "bw-preview.png"
@@ -298,8 +302,19 @@ def test_view_wiring():
     assert it3.followup.sent, "Acak tidak mengirim pesan baru"
     assert it3.followup.sent[-1]["file"].filename == "bw-preview.png"
     assert isinstance(it3.followup.sent[-1]["view"], st.BwResultView)
-    assert it3.response.status.deleted, "status Acak tidak dihapus setelah hasil terkirim"
+    assert it3.message.deleted, "status Acak tidak dihapus setelah hasil terkirim"
     print("PASS UI: modal -> pesan baru + konfirmasi (Apply/Acak/Customize lagi), status dihapus, apply publik")
+
+
+def test_resolution_preserved():
+    """Foto di bawah batas upload harus mempertahankan resolusi asli (tidak di-downscale/burem)."""
+    for size in [(640, 480), (1920, 1080), (2048, 1536)]:
+        im = make_photo(size[0], size[1], seed=size[0] % 97)
+        out = st.render_bw(png_bytes(im), {**st.DEFAULT_CUSTOM, "grain": 40})
+        o = Image.open(io.BytesIO(out))
+        assert o.size == size, f"resolusi berubah {size} -> {o.size}"
+        assert o.mode == "L"
+    print("PASS resolusi: output == input untuk 640x480, 1920x1080, 2048x1536 (lossless, tanpa downscale)")
 
 
 def test_output_size_cap():
@@ -396,8 +411,8 @@ if __name__ == "__main__":
     st._settings = lambda: {}
     fns = [
         test_render_combinations, test_custom_validation, test_corrupt, test_oversize,
-        test_overres, test_exif_and_alpha, test_output_size_cap, test_view_wiring,
-        test_config_overrides, test_config_validation,
+        test_overres, test_exif_and_alpha, test_resolution_preserved, test_output_size_cap,
+        test_view_wiring, test_config_overrides, test_config_validation,
     ]
     failed = 0
     for fn in fns:

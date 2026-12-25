@@ -178,20 +178,26 @@ def render_bw(data: bytes, params: dict[str, Any]) -> bytes:
 
     g = ImageEnhance.Sharpness(g).enhance(params["sharpness"] / 100)
 
+    # Simpan pada resolusi ASLI dengan kompresi PNG lossless maksimal.
+    # compress_level=9 = file lebih kecil tanpa menurunkan kualitas/resolusi
+    # (lossless), jadi hasil tetap tajam dan tidak "burem".
     buf = io.BytesIO()
-    # Tanpa optimize=True: encode PNG optimize bisa puluhan detik untuk foto
-    # beresolusi besar dan membuat preview terlihat "stuck loading".
-    g.save(buf, "PNG")
+    g.save(buf, "PNG", compress_level=9)
     out = buf.getvalue()
-    # PNG foto ber-noise buruk kompresinya; jaga hasil tetap di bawah batas
-    # upload Discord (8 MB) dengan downscale bertahap bila perlu.
+    # Downscale HANYA sebagai jalan terakhir bila tetap melewati batas upload
+    # Discord (8 MB) — mis. foto sangat besar + grain tinggi. Dilakukan pelan
+    # (0.9x per langkah) dengan filter LANCZOS agar penurunan kualitas minim.
+    limit = 7_900_000
     scale = 1.0
-    while len(out) > 7_500_000 and scale > 0.3:
-        scale *= 0.75
+    while len(out) > limit and scale > 0.5:
+        scale *= 0.9
         smaller = g.copy()
-        smaller.thumbnail((max(1, int(g.width * scale)), max(1, int(g.height * scale))))
+        smaller.thumbnail(
+            (max(1, int(g.width * scale)), max(1, int(g.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
         buf = io.BytesIO()
-        smaller.save(buf, "PNG")
+        smaller.save(buf, "PNG", compress_level=9)
         out = buf.getvalue()
     return out
 
@@ -338,10 +344,12 @@ class BwCustomModal(discord.ui.Modal, title="Custom B&W Effect"):
         self.view_ref.custom = params
         # ACK cepat dengan placeholder, lalu render dan kirim hasil sebagai
         # pesan baru (bukan edit pesan panel). Pesan status dihapus begitu
-        # hasil render terkirim.
-        status_msg = None
+        # hasil render terkirim. Yang dihapus adalah interaction.message
+        # (Message asli), karena edit_message() di dpy 2.7 tidak mengembalikan
+        # objek yang bisa di-delete.
+        status_msg = interaction.message
         try:
-            status_msg = await interaction.response.edit_message(
+            await interaction.response.edit_message(
                 content="⏳ Merender efek baru...", embed=None, attachments=[], view=self.view_ref
             )
         except discord.HTTPException:
@@ -394,7 +402,7 @@ class BwStudioView(discord.ui.View):
             pass
 
     async def render_and_deliver(
-        self, interaction: discord.Interaction, *, replace: Optional[discord.InteractionMessage] = None
+        self, interaction: discord.Interaction, *, replace: Optional[discord.Message] = None
     ) -> None:
         """Render settings terkini lalu kirim hasilnya sebagai pesan baru + konfirmasi."""
         async with self._lock:
@@ -426,21 +434,26 @@ class BwStudioView(discord.ui.View):
             traceback.print_exc()
             return
         # Hasil sudah terkirim — bersihkan pesan status "Merender..." bila ada.
-        if replace is not None:
+        # dpy 2.7: edit_message() mengembalikan InteractionCallbackResponse (tanpa
+        # .delete), jadi yang dihapus adalah interaction.message (objek Message).
+        # Guard getattr agar aman bila objek tak punya delete / sudah None.
+        deleter = getattr(replace, "delete", None)
+        if callable(deleter):
             try:
-                await replace.delete()
+                await deleter()
             except discord.HTTPException:
                 pass
 
     async def randomize(self, interaction: discord.Interaction) -> None:
         """Generate efek acak lalu render sebagai pesan baru + konfirmasi."""
         self.custom = random_params()
+        status_msg = interaction.message
         try:
-            status_msg = await interaction.response.edit_message(
+            await interaction.response.edit_message(
                 content="⏳ Merender efek acak...", embed=None, attachments=[], view=self
             )
         except discord.HTTPException:
-            status_msg = None
+            pass
         await self.render_and_deliver(interaction, replace=status_msg)
 
     async def send_final(self, interaction: discord.Interaction, *, label: Optional[str] = None) -> None:
